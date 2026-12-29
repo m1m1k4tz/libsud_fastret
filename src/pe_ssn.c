@@ -101,6 +101,14 @@ static bool extract_stub_ssn(const uint8_t *stub, size_t avail, uint32_t *out_ss
     return false;
 }
 
+static inline bool pe_name_eq(const char *name, size_t max_nlen,
+                              const char *expected, size_t expected_len)
+{
+    return (max_nlen > expected_len) &&
+           (name[expected_len] == '\0') &&
+           (memcmp(name, expected, expected_len) == 0);
+}
+
 bool sud_ssn_parse_pe_image(const uint8_t *base, size_t max_size, struct sud_ssn_table *out)
 {
     if (!base || !out || max_size < 0x100) {
@@ -122,8 +130,12 @@ bool sud_ssn_parse_pe_image(const uint8_t *base, size_t max_size, struct sud_ssn
         return false;
     }
     uint16_t machine = rd_u16(nt + 4);
+    uint16_t opt_hdr_size = rd_u16(nt + 20);
     uint16_t opt_magic = rd_u16(nt + 24);
-    if (machine != 0x8664U || opt_magic != 0x020bU) {
+    if (machine != 0x8664U || opt_magic != 0x020bU || opt_hdr_size < 120U) {
+        return false;
+    }
+    if ((size_t)e_lfanew + 24U + (size_t)opt_hdr_size > max_size) {
         return false;
     }
 
@@ -175,20 +187,20 @@ bool sud_ssn_parse_pe_image(const uint8_t *base, size_t max_size, struct sud_ssn
         }
         const char *name = (const char *)(base + name_rva);
         size_t max_nlen = max_size - (size_t)name_rva;
-        if (max_nlen < 16 || name[0] != 'N' || name[1] != 't') {
+        if (max_nlen <= 16 || name[0] != 'N' || name[1] != 't') {
             continue;
         }
 
         uint32_t *slot = NULL;
-        if (strncmp(name, "NtQueryPerformanceCounter", max_nlen) == 0) {
+        if (pe_name_eq(name, max_nlen, "NtQueryPerformanceCounter", 25)) {
             slot = &parsed.nt_query_performance_counter;
-        } else if (strncmp(name, "NtDelayExecution", max_nlen) == 0) {
+        } else if (pe_name_eq(name, max_nlen, "NtDelayExecution", 16)) {
             slot = &parsed.nt_delay_execution;
-        } else if (strncmp(name, "NtYieldExecution", max_nlen) == 0) {
+        } else if (pe_name_eq(name, max_nlen, "NtYieldExecution", 16)) {
             slot = &parsed.nt_yield_execution;
-        } else if (strncmp(name, "NtQuerySystemTime", max_nlen) == 0) {
+        } else if (pe_name_eq(name, max_nlen, "NtQuerySystemTime", 17)) {
             slot = &parsed.nt_query_system_time;
-        } else if (strncmp(name, "NtQueryInformationProcess", max_nlen) == 0) {
+        } else if (pe_name_eq(name, max_nlen, "NtQueryInformationProcess", 25)) {
             slot = &parsed.nt_query_information_process;
         } else {
             continue;
@@ -244,6 +256,20 @@ static bool parse_hex_u64(const char **p, uint64_t *out)
     return any;
 }
 
+static bool try_parse_candidate(uint64_t cand_start, uint64_t cand_end,
+                                struct sud_ssn_table *out)
+{
+    if (!cand_start || cand_end <= cand_start) {
+        return false;
+    }
+    size_t mapped_span = (size_t)(cand_end - cand_start);
+    if (mapped_span > (64U * 1024U * 1024U)) {
+        mapped_span = 64U * 1024U * 1024U;
+    }
+    const uint8_t *base = (const uint8_t *)(uintptr_t)cand_start;
+    return sud_ssn_parse_pe_image(base, mapped_span, out);
+}
+
 static bool scan_proc_maps_for_ntdll(struct sud_ssn_table *out)
 {
     int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
@@ -255,6 +281,14 @@ static bool scan_proc_maps_for_ntdll(struct sud_ssn_table *out)
     char line[512];
     size_t line_len = 0;
     bool found = false;
+
+    /*
+     * Track contiguous readable VMAs starting at an ntdll.dll PE header so we
+     * never read past mapped memory even if an untrusted PE claims a larger
+     * SizeOfImage than the actual mapped regions.
+     */
+    uint64_t cand_start = 0;
+    uint64_t cand_end = 0;
 
     for (;;) {
         ssize_t n = read(fd, buf, sizeof(buf));
@@ -292,24 +326,25 @@ static bool scan_proc_maps_for_ntdll(struct sud_ssn_table *out)
                     while (*p == ' ') p++;
 
                     size_t path_len = strlen(p);
-                    if (readable && got_off && file_off == 0 &&
-                        end > start && (end - start) >= 0x1000 &&
-                        path_ends_with_ntdll(p, path_len)) {
-                        const uint8_t *base = (const uint8_t *)(uintptr_t)start;
-                        /* Read SizeOfImage from PE header if valid; cap at 64 MiB */
-                        size_t map_span = (size_t)(end - start);
-                        if (base[0] == 'M' && base[1] == 'Z') {
-                            uint32_t lfa = rd_u32(base + 0x3c);
-                            if (lfa >= 0x40 && (size_t)lfa + 0x60 <= map_span) {
-                                uint32_t img_sz = rd_u32(base + lfa + 24 + 56);
-                                if (img_sz >= map_span && img_sz <= (64U * 1024U * 1024U)) {
-                                    map_span = (size_t)img_sz;
-                                }
-                            }
-                            if (sud_ssn_parse_pe_image(base, map_span, out)) {
+                    if (cand_start != 0) {
+                        if (readable && start == cand_end && end > start &&
+                            (end - cand_start) <= (64U * 1024U * 1024U)) {
+                            cand_end = end;
+                        } else {
+                            if (try_parse_candidate(cand_start, cand_end, out)) {
                                 found = true;
                             }
+                            cand_start = 0;
+                            cand_end = 0;
                         }
+                    }
+
+                    if (!found && cand_start == 0 &&
+                        readable && got_off && file_off == 0 &&
+                        end > start && (end - start) >= 0x1000 &&
+                        path_ends_with_ntdll(p, path_len)) {
+                        cand_start = start;
+                        cand_end = end;
                     }
                 }
             }
@@ -318,6 +353,10 @@ static bool scan_proc_maps_for_ntdll(struct sud_ssn_table *out)
         if (found) {
             break;
         }
+    }
+
+    if (!found && cand_start != 0) {
+        found = try_parse_candidate(cand_start, cand_end, out);
     }
 
     close(fd);

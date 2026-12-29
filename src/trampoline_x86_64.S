@@ -94,13 +94,27 @@ sud_fast_return_trampoline:
  * If any of the 3 labeled instructions triggers SIGSEGV, fast_sigsegv_handler
  * redirects RIP to sud_safe_access_fault, returning 0 instead of crashing.
  */
+.hidden sud_safe_read_u16
 .hidden sud_safe_read_u64
 .hidden sud_safe_write_u64
 .hidden sud_safe_write_u32
+.hidden sud_safe_r16_insn
 .hidden sud_safe_r64_insn
 .hidden sud_safe_w64_insn
 .hidden sud_safe_w32_insn
 .hidden sud_safe_access_fault
+
+.globl sud_safe_read_u16
+.type sud_safe_read_u16, @function
+/* int sud_safe_read_u16(const void *ptr, uint16_t *out); */
+sud_safe_read_u16:
+.globl sud_safe_r16_insn
+sud_safe_r16_insn:
+    movzx eax, word ptr [rdi]
+    mov word ptr [rsi], ax
+    mov eax, 1
+    ret
+.size sud_safe_read_u16, .-sud_safe_read_u16
 
 .globl sud_safe_read_u64
 .type sud_safe_read_u64, @function

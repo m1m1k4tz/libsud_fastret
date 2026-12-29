@@ -125,12 +125,13 @@ gcc -O2 -Wall -Wextra -Wno-unused-parameter -Werror \
     "$LINUX_SRC/tools/testing/selftests/syscall_user_dispatch/sud_test.c" \
     -o "$WORK/sud_test"
 
-cp "$REPO_ROOT/libsud_fastret.so"    "$WORK/libsud_fastret.so"
-cp "$REPO_ROOT/test_correctness"     "$WORK/test_correctness"
-cp "$REPO_ROOT/test_kernel_security" "$WORK/test_kernel_security"
-cp "$REPO_ROOT/bench_sud"            "$WORK/bench_sud"
+cp "$REPO_ROOT/libsud_fastret.so"       "$WORK/libsud_fastret.so"
+cp "$REPO_ROOT/test_correctness"        "$WORK/test_correctness"
+cp "$REPO_ROOT/test_kernel_security"    "$WORK/test_kernel_security"
+cp "$REPO_ROOT/test_userspace_security" "$WORK/test_userspace_security"
+cp "$REPO_ROOT/bench_sud"               "$WORK/bench_sud"
 
-# Copy minimal shared libraries required by sud_test, test_correctness, test_kernel_security, bench_sud, libsud_fastret.so
+# Copy minimal shared libraries required by sud_test, test_correctness, security suites, bench_sud, libsud_fastret.so
 copy_deps() {
     local bin="$1"
     ldd "$bin" | awk '/=> \// {print $3} /^\t\// {print $1}' | while read -r lib; do
@@ -145,6 +146,7 @@ copy_deps() {
 copy_deps "$WORK/sud_test"
 copy_deps "$WORK/test_correctness"
 copy_deps "$WORK/test_kernel_security"
+copy_deps "$WORK/test_userspace_security"
 copy_deps "$WORK/bench_sud"
 copy_deps "$WORK/libsud_fastret.so"
 
@@ -179,6 +181,11 @@ grep -qE "Summary: pass=[0-9]+ skip=[0-9]+ warn=0 fail=0" "$QEMU_LOG" || {
     echo "[FAIL] Kernel security audit suite reported warnings or failures inside QEMU!" >&2
     exit 1
 }
+USEC_PASS_COUNT="$(grep -cE "Userspace Security Summary: pass=[0-9]+ skip=[0-9]+ fail=0" "$QEMU_LOG" || true)"
+if [[ "$USEC_PASS_COUNT" -lt 2 ]]; then
+    echo "[FAIL] Expected both Stage 1 and LIVE Stage 2 userspace security audits to pass (observed ${USEC_PASS_COUNT})!" >&2
+    exit 1
+fi
 grep -q "ALL CORRECTNESS TESTS PASSED (LD_PRELOAD fast-return mode)" "$QEMU_LOG" || {
     echo "[FAIL] Stage 1 test_correctness did not pass inside QEMU!" >&2
     exit 1

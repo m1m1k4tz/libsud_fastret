@@ -1228,6 +1228,7 @@ static void test_pe_ssn_auto_discovery(void)
     uint8_t *nt = pe + 0x80;
     wr_u32(nt + 0, 0x00004550U);       /* "PE\0\0" */
     wr_u16(nt + 4, 0x8664U);           /* IMAGE_FILE_MACHINE_AMD64 */
+    wr_u16(nt + 20, 0x00f0U);          /* SizeOfOptionalHeader (PE32+) */
     wr_u16(nt + 24, 0x020bU);          /* PE32+ Optional Header Magic */
     wr_u32(nt + 24 + 56, 0x1000U);     /* SizeOfImage */
     wr_u32(nt + 24 + 108, 16U);        /* NumberOfRvaAndSizes */

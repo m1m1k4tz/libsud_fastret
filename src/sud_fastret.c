@@ -79,9 +79,11 @@ extern void sud_fast_return_trampoline(const mcontext_t *mc,
     __attribute__((noreturn));
 
 /* Fault-safe user memory accessors and fault PC labels in src/trampoline_x86_64.S */
+extern int sud_safe_read_u16(const void *ptr, uint16_t *out);
 extern int sud_safe_read_u64(const void *ptr, uint64_t *out);
 extern int sud_safe_write_u64(void *ptr, uint64_t val);
 extern int sud_safe_write_u32(void *ptr, uint32_t val);
+extern const char sud_safe_r16_insn[];
 extern const char sud_safe_r64_insn[];
 extern const char sud_safe_w64_insn[];
 extern const char sud_safe_w32_insn[];
@@ -138,10 +140,23 @@ static bool g_try_stage2 = false;
 static uint16_t g_user_cs64 = 0x33; /* Captured dynamically in constructor */
 static uint64_t g_xcr0_mask = 0;    /* Detected OSXSAVE XCR0 mask (x87/SSE/AVX/AVX-512) */
 
+/*
+ * Reject NULL-page, wrap-around, and high-canonical kernel pointers while
+ * permitting both 4-level (47-bit) and LA57 (56-bit) user virtual addresses.
+ * Unmapped 4-level gaps above 47-bit are caught safely by the __ex_table.
+ */
 static inline bool is_valid_user_addr(const void *p, size_t len)
 {
     uintptr_t a = (uintptr_t)p;
-    return (a >= 0x1000ULL) && (a + len > a) && (a + len <= 0x0000800000000000ULL);
+    return (a >= 0x1000ULL) && (a + len > a) && (a + len <= 0x00ffffffffffffffULL);
+}
+
+static inline bool safe_read_u16(const void *ptr, uint16_t *out)
+{
+    if (__builtin_expect(!is_valid_user_addr(ptr, sizeof(uint16_t)), 0)) {
+        return false;
+    }
+    return sud_safe_read_u16(ptr, out) != 0;
 }
 
 static inline bool safe_read_u64(const void *ptr, uint64_t *out)
@@ -351,7 +366,8 @@ static void fast_sigsegv_handler(int sig, siginfo_t *info, void *ucontext_void)
     if (ucontext_void) {
         ucontext_t *uc = (ucontext_t *)ucontext_void;
         uintptr_t fault_rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
-        if (fault_rip == (uintptr_t)sud_safe_r64_insn ||
+        if (fault_rip == (uintptr_t)sud_safe_r16_insn ||
+            fault_rip == (uintptr_t)sud_safe_r64_insn ||
             fault_rip == (uintptr_t)sud_safe_w64_insn ||
             fault_rip == (uintptr_t)sud_safe_w32_insn) {
             uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)sud_safe_access_fault;
@@ -360,15 +376,19 @@ static void fast_sigsegv_handler(int sig, siginfo_t *info, void *ucontext_void)
     }
 
     if (__atomic_load_n(&wine_sigsegv_registered, __ATOMIC_ACQUIRE)) {
-        if (wine_sigsegv_act.sa_flags & SA_SIGINFO) {
-            if (wine_sigsegv_act.sa_sigaction) {
-                wine_sigsegv_act.sa_sigaction(sig, info, ucontext_void);
+        struct sigaction act = wine_sigsegv_act;
+        if (act.sa_flags & SA_RESETHAND) {
+            __atomic_store_n(&wine_sigsegv_registered, false, __ATOMIC_RELEASE);
+        }
+        if (act.sa_flags & SA_SIGINFO) {
+            if (act.sa_sigaction) {
+                act.sa_sigaction(sig, info, ucontext_void);
                 return;
             }
-        } else if (wine_sigsegv_act.sa_handler &&
-                   wine_sigsegv_act.sa_handler != SIG_DFL &&
-                   wine_sigsegv_act.sa_handler != SIG_IGN) {
-            wine_sigsegv_act.sa_handler(sig);
+        } else if (act.sa_handler &&
+                   act.sa_handler != SIG_DFL &&
+                   act.sa_handler != SIG_IGN) {
+            act.sa_handler(sig);
             return;
         }
     }
@@ -411,9 +431,12 @@ static void fast_sigsys_handler(int sig, siginfo_t *info, void *ucontext_void)
      * Note on Linux SUD RIP behavior:
      * On x86_64, entry_SYSCALL_64 already advanced RIP past `0f 05` (2 bytes),
      * so gregs[REG_RIP] points to the instruction *after* `syscall`.
-     * Verify the preceding 2 bytes were indeed `syscall` (0x0f 0x05).
+     * Verify the preceding 2 bytes were indeed `syscall` (0x0f 0x05) using
+     * fault-safe memory access (safe even on execute-only PROT_EXEC pages).
      */
-    if (__builtin_expect(rip < 2 || *(const uint16_t *)(rip - 2) != 0x050f, 0)) {
+    uint16_t insn = 0;
+    if (__builtin_expect(rip < 2 || !safe_read_u16((const void *)(uintptr_t)(rip - 2), &insn) ||
+                         insn != 0x050f, 0)) {
         goto fallback;
     }
 
@@ -792,7 +815,7 @@ static int sigaction_sigsegv_locked(const struct sigaction *act, struct sigactio
 
     struct sigaction custom_act = *act;
     custom_act.sa_sigaction = fast_sigsegv_handler;
-    custom_act.sa_flags |= SA_SIGINFO;
+    custom_act.sa_flags = (custom_act.sa_flags | SA_SIGINFO) & ~SA_RESETHAND;
 
     int ret = real_sigaction(SIGSEGV, &custom_act, NULL);
     if (ret != 0) {

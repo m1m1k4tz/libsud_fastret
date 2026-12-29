@@ -3,11 +3,19 @@ set -euo pipefail
 
 LIB="./libsud_fastret.so"
 BIN="./test_correctness"
+USEC_BIN="./test_userspace_security"
+KSEC_BIN="./test_kernel_security"
 
-echo "=== [E2E 1/5] ELF symbol exports & zero-SIMD / zero-PLT hot-path audit ==="
+echo "=== [E2E 1/7] ELF symbol exports, binary hardening, & zero-SIMD / zero-PLT audit ==="
 for sym in prctl syscall sigaction __sigaction __sud_kernel_trampoline __wine_sud_kernel_trampoline; do
     if ! nm -D "$LIB" | grep -qE " T ${sym}$"; then
         echo "FAIL: missing exported symbol '${sym}' in ${LIB}" >&2
+        exit 1
+    fi
+done
+for hidden_sym in sud_stage2_dispatch sud_stage2_fallback tls_trampoline sud_safe_read_u16 sud_safe_read_u64 sud_safe_write_u64 sud_safe_write_u32; do
+    if nm -D --defined-only "$LIB" | grep -qE " [A-Z] ${hidden_sym}$"; then
+        echo "FAIL: internal symbol '${hidden_sym}' leaked in dynamic symbol table of ${LIB}" >&2
         exit 1
     fi
 done
@@ -20,22 +28,38 @@ if echo "$HOT_DISASM" | grep -q '__tls_get_addr'; then
     echo "FAIL: __tls_get_addr PLT call found in hot path (expected initial-exec TLS)" >&2
     exit 1
 fi
-echo "[PASS] Exported hooks + Stage 2 trampoline verified + 0 XMM/YMM/ZMM + 0 __tls_get_addr in hot path"
+if ! readelf -lW "$LIB" | grep -qE 'GNU_STACK.*RW '; then
+    echo "FAIL: PT_GNU_STACK is missing or executable in ${LIB}" >&2
+    exit 1
+fi
+if ! readelf -lW "$LIB" | grep -q 'GNU_RELRO'; then
+    echo "FAIL: PT_GNU_RELRO missing in ${LIB}" >&2
+    exit 1
+fi
+if ! readelf -dW "$LIB" | grep -qE 'BIND_NOW|\(FLAGS_1\).*NOW'; then
+    echo "FAIL: BIND_NOW (Full RELRO / eager GOT binding) missing in ${LIB}" >&2
+    exit 1
+fi
+if readelf -dW "$LIB" | grep -q 'TEXTREL'; then
+    echo "FAIL: forbidden TEXTREL found in ${LIB}" >&2
+    exit 1
+fi
+echo "[PASS] Exports + hidden hygiene + 0 XMM/YMM/ZMM + 0 __tls_get_addr + NX stack + Full RELRO/BIND_NOW + 0 TEXTREL"
 
 echo ""
-echo "=== [E2E 2/5] Correctness suite: Baseline (no LD_PRELOAD) ==="
+echo "=== [E2E 2/7] Correctness suite: Baseline (no LD_PRELOAD) ==="
 "$BIN"
 
 echo ""
-echo "=== [E2E 3/5] Correctness suite: Fast-Return (LD_PRELOAD=${LIB}) ==="
+echo "=== [E2E 3/7] Correctness suite: Fast-Return (LD_PRELOAD=${LIB}) ==="
 LD_PRELOAD="$LIB" "$BIN" --expect-fastret
 
 echo ""
-echo "=== [E2E 4/5] Correctness suite: Runtime kill-switch (SUD_FASTRET_ENABLE=0) ==="
+echo "=== [E2E 4/7] Correctness suite: Runtime kill-switch (SUD_FASTRET_ENABLE=0) ==="
 SUD_FASTRET_ENABLE=0 LD_PRELOAD="$LIB" "$BIN"
 
 echo ""
-echo "=== [E2E 5/5] Kernel runtime verification (SUD_FASTRET_STATS + strace rt_sigreturn == 0) ==="
+echo "=== [E2E 5/7] Kernel runtime verification (SUD_FASTRET_STATS + strace rt_sigreturn == 0) ==="
 STATS_OUT="$(SUD_FASTRET_STATS=1 LD_PRELOAD="$LIB" "$BIN" --expect-fastret --fastpath-only 2>&1)"
 echo "$STATS_OUT"
 
@@ -79,4 +103,12 @@ else
 fi
 
 echo ""
-echo "=== ALL E2E RUNTIME VERIFICATIONS PASSED ==="
+echo "=== [E2E 6/7] Userspace Security Audit Suite (LD_PRELOAD=${LIB}) ==="
+LD_PRELOAD="$LIB" "$USEC_BIN"
+
+echo ""
+echo "=== [E2E 7/7] Kernel Security Audit Suite (host kernel) ==="
+"$KSEC_BIN"
+
+echo ""
+echo "=== ALL E2E RUNTIME & SECURITY AUDIT VERIFICATIONS PASSED ==="

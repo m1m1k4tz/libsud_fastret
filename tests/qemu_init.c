@@ -74,9 +74,24 @@ int main(void)
     fails += run_cmd("Kernel security audit suite (28 tests, live trampoline)",
                      sec_argv, base_env);
 
+    /* 1c. Userspace security audit suite (Stage 1 LD_PRELOAD) */
+    char *usec_argv[] = { "/test_userspace_security", NULL };
+    char *s1_env[]  = { "LD_PRELOAD=/libsud_fastret.so", "PATH=/bin:/usr/bin", NULL };
+    fails += run_cmd("Userspace security audit suite (Stage 1 LD_PRELOAD)",
+                     usec_argv, s1_env);
+
+    /* 1d. Userspace security audit suite (LIVE Stage 2 Kernel SYSRETQ) */
+    char *s2_sec_env[] = {
+        "LD_PRELOAD=/libsud_fastret.so",
+        "SUD_FASTRET_STAGE2=1",
+        "PATH=/bin:/usr/bin",
+        NULL
+    };
+    fails += run_cmd("Userspace security audit suite (LIVE Stage 2 Kernel SYSRETQ)",
+                     usec_argv, s2_sec_env);
+
     /* 2. libsud_fastret Stage 1 correctness suite on patched kernel */
     char *tc_argv[] = { "/test_correctness", "--expect-fastret", NULL };
-    char *s1_env[]  = { "LD_PRELOAD=/libsud_fastret.so", "PATH=/bin:/usr/bin", NULL };
     fails += run_cmd("libsud_fastret Stage 1 test_correctness (13 suites)",
                      tc_argv, s1_env);
 
