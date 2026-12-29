@@ -35,10 +35,11 @@ Loaded externally via `LD_PRELOAD`, keeping custom optimization logic completely
 ## Build, Test, and Verify (Linux 5.11+ x86_64)
 
 ```bash
-make all      # Build libsud_fastret.so, bench_sud, and test_correctness (-Wall -Wextra -Werror)
-make test     # Run 13-suite correctness tests (baseline + LD_PRELOAD fast-return)
-make verify   # Full E2E verification (ELF/disasm audit, kill-switch, stats, strace rt_sigreturn == 0)
-make bench    # Run 500,000-call NtQueryPerformanceCounter benchmark
+make all            # Build libsud_fastret.so, bench_sud, and test_correctness (-Wall -Wextra -Werror)
+make test           # Run 13-suite correctness tests (baseline + LD_PRELOAD fast-return)
+make verify         # Full host E2E verification (ELF/disasm audit, kill-switch, stats, strace rt_sigreturn == 0)
+make verify-kernel  # Patch checkpatch --strict, x86-64 + ARCH=i386 W=1 builds, live QEMU boot (sud_test + live Stage 2)
+make bench          # Run 500,000-call NtQueryPerformanceCounter benchmark
 ```
 
 ### Runtime Verification Highlights
@@ -57,7 +58,7 @@ make bench    # Run 500,000-call NtQueryPerformanceCounter benchmark
   10. `PR_SYS_DISPATCH_INCLUSIVE_ON` (`2`) selector capture via both `prctl()` and `syscall(SYS_prctl, ...)`.
   11. `NtQuerySystemTime` (`0x005a`) FILETIME + `NtQueryInformationProcess` (`0x0019` classes `7`, `0x1e`, `0x1f`, length mismatch, and fallback).
   12. Synthetic minimal 64-bit PE `ntdll.dll` export scanning overriding shifted SSNs (`0x0131`, `0x0134`, `0x0146`, `0x015a`, `0x0119`).
-  13. Stage 2 `__wine_sud_kernel_trampoline` simulated `SYSRETQ` arrival (10,000 GPR/`XMM0`–`XMM15`/`DF`/`MXCSR`/`RCX`/`R11` + 1,000 256-bit AVX `YMM0`–`YMM15` + cold `0x0199` fallback + `SUD_FASTRET_STAGE2=1` stock-kernel fallback).
+  13. Stage 2 `__wine_sud_kernel_trampoline` simulated `SYSRETQ` arrival (10,000 GPR/`XMM0`–`XMM15`/`DF`/`MXCSR`/`RCX`/`R11` + 1,000 256-bit AVX `YMM0`–`YMM15` + cold `0x0199` fallback with `xsave64`/`fxsave64` preservation + `SUD_FASTRET_STAGE2=1` stock-kernel fallback).
 - **Kernel `strace` check:** `rt_sigreturn` count drops from `1150` (baseline) to `0` (fast-return) across 1,150 fast-path traps (`1000` QPC + `50` Delay + `100` Yield).
 
 ## Benchmark (Linux 6.18.65 x86_64, 500,000 `NtQueryPerformanceCounter` calls)
@@ -68,13 +69,20 @@ make bench    # Run 500,000-call NtQueryPerformanceCounter benchmark
 | Stage 1 Fast-Return (`LD_PRELOAD`, zero `rt_sigreturn`) | 1068.74 ms | **2,137.5 ns/call** | **1,049.1 ns/call** (-32.9%) | **1.49×** |
 | Stage 2 Trampoline (`__wine_sud_kernel_trampoline` user-space floor, zero `SIGSYS`/`xsave`) | 43.68 ms | **87.4 ns/call** | **3,099.2 ns/call** (-97.3%) | **36.5×** *(user-space floor)* |
 
-## Stage 2 Linux Kernel RFC v3 Patch Series (`PR_SYS_DISPATCH_TRAMPOLINE_ON`)
+## Stage 2 Linux Kernel RFC v4 Patch Series (`PR_SYS_DISPATCH_TRAMPOLINE_ON`)
 
-An upstream-style 3-patch RFC v3 series for Linux 6.x x86-64 is included under [`kernel/`](kernel/) (verified cleanly via sequential `git apply --check` against `torvalds/linux`, `scripts/checkpatch.pl --strict`, and live kselftest compile/run):
+An upstream-style 3-patch RFC v4 series for Linux 6.x/7.x x86-64 is included under [`kernel/`](kernel/) and verified end-to-end by [`tests/verify_kernel_e2e.sh`](tests/verify_kernel_e2e.sh) (`make verify-kernel`):
 
-1. [`kernel/0001-entry-sud-add-PR_SYS_DISPATCH_TRAMPOLINE_ON-core-plu.patch`](kernel/0001-entry-sud-add-PR_SYS_DISPATCH_TRAMPOLINE_ON-core-plu.patch) — UAPI (`PR_SYS_DISPATCH_TRAMPOLINE_ON = 3`, 48-byte `struct syscall_user_dispatch_trampoline` with `EXCLUSIVE`/`INCLUSIVE` `flags`), generic SUD plumbing with `__weak` arch defaults (`-EOPNOTSUPP` on unsupported arches), cross-task ptrace guards (`-EINVAL` on `SET`, `-EOPNOTSUPP` on `GET`), and full `clear_syscall_work_syscall_user_dispatch()` cleanup across both `fork()`/`clone()` and `execve()`. (`checkpatch.pl --strict`: 0 errors, 0 warnings, 0 checks)
-2. [`kernel/0002-x86-entry-implement-SUD-SYSRETQ-trampoline-dispatch.patch`](kernel/0002-x86-entry-implement-SUD-SYSRETQ-trampoline-dispatch.patch) — Out-of-line x86-64 `SYSRETQ` trampoline implementation in `arch/x86/entry/sud.c` (zero header additions to `asm/syscall.h`), enforcing Intel CET User Shadow Stack (`shstk_is_enabled()`) rejection/fallback, runtime 4-level/LA57 `TASK_SIZE_MAX` + `__VIRTUAL_MASK` bounds, `regs->cs`/`regs->ss` + `TF`/`RF` + compat/x32 fallback, LAM `untagged_addr(sd->selector)`, and `syscall_set_nr(current, regs, -1)` after `syscall_rollback()` so pending async signals cannot trigger `-ERESTARTSYS` `RIP -= 2` corruption on `trampoline_rip`.
-3. [`kernel/0003-selftests-sud-docs-add-PR_SYS_DISPATCH_TRAMPOLINE_ON.patch`](kernel/0003-selftests-sud-docs-add-PR_SYS_DISPATCH_TRAMPOLINE_ON.patch) — Four new kselftests in `tools/testing/selftests/syscall_user_dispatch/sud_test.c` (`trampoline_bad_param`, `trampoline_ptrace_eopnotsupp`, `trampoline_fork_reset`, and x86-64 `trampoline_dispatch_and_return` with live `XMM0` preservation check; compiled with `-Wall -Wextra -Werror` and verified live: 11/11 pass, 7 pass + 4 clean `SKIP` on unpatched 6.18.65) plus `Documentation/admin-guide/syscall-user-dispatch.rst` documentation. (`checkpatch.pl --strict`: 0 errors, 0 warnings, 0 checks)
+1. [`kernel/0001-entry-sud-add-PR_SYS_DISPATCH_TRAMPOLINE_ON-core-plu.patch`](kernel/0001-entry-sud-add-PR_SYS_DISPATCH_TRAMPOLINE_ON-core-plu.patch) — UAPI (`PR_SYS_DISPATCH_TRAMPOLINE_ON = 3`, 48-byte `struct syscall_user_dispatch_trampoline` with `EXCLUSIVE`/`INCLUSIVE` `flags`, plus extensible 48-byte `struct ptrace_sud_config_v2` for CRIU checkpoint/restore keeping legacy 32-byte `struct ptrace_sud_config` unchanged), generic SUD plumbing with `__weak` arch defaults (`-EOPNOTSUPP` on unsupported arches), and full `clear_syscall_work_syscall_user_dispatch()` cleanup across both `fork()`/`clone()` and `execve()`. (`checkpatch.pl --strict`: 0 errors, 0 warnings, 0 checks)
+2. [`kernel/0002-x86-entry-implement-SUD-SYSRETQ-trampoline-dispatch.patch`](kernel/0002-x86-entry-implement-SUD-SYSRETQ-trampoline-dispatch.patch) — Out-of-line x86-64 `SYSRETQ` trampoline implementation in `arch/x86/entry/sud.c` (zero header additions to `asm/syscall.h`), enforcing task-aware Intel CET User Shadow Stack (`ARCH_SHSTK_SHSTK` / `shstk_is_enabled()`) rejection/fallback, runtime 4-level/LA57 `TASK_SIZE_MAX` + `__VIRTUAL_MASK` bounds, `regs->cs`/`regs->ss` + `TF`/`RF` + `!in_ia32_syscall()` fallback (ABI-agnostic—does not misclassify foreign bit-30 syscall IDs as x32), LAM `untagged_addr()` on both `selector` and `trampoline_tls`, and `syscall_set_nr(current, regs, -1)` after `syscall_rollback()` so pending async signals cannot trigger `-ERESTARTSYS` `RIP -= 2` corruption on `trampoline_rip`.
+3. [`kernel/0003-selftests-sud-docs-add-PR_SYS_DISPATCH_TRAMPOLINE_ON.patch`](kernel/0003-selftests-sud-docs-add-PR_SYS_DISPATCH_TRAMPOLINE_ON.patch) — Five new kselftests in `tools/testing/selftests/syscall_user_dispatch/sud_test.c` (`trampoline_bad_param`, `trampoline_ptrace_config` testing legacy 32-byte `-EOPNOTSUPP`/`-EINVAL` + 48-byte CRIU `ptrace_sud_config_v2` checkpoint/restore with live tracee dispatch, `trampoline_fork_reset`, x86-64 `trampoline_dispatch_and_return` with live `XMM0` preservation, and `trampoline_async_signal_no_restart` firing `SA_RESTART` `SIGALRM` under `RAX = -512`) plus `Documentation/admin-guide/syscall-user-dispatch.rst`. (`checkpatch.pl --strict`: 0 errors, 0 warnings, 0 checks)
+
+### Live QEMU Patched-Kernel E2E Results (`make verify-kernel`)
+
+- **Compiler checks:** `x86_64` `W=1` (`kernel/entry/syscall_user_dispatch.o`, `arch/x86/entry/sud.o`, full `bzImage` with `CONFIG_X86_USER_SHADOW_STACK=y`, `CONFIG_X86_5LEVEL=y`, `CONFIG_IA32_EMULATION=y`, `CONFIG_X86_X32_ABI=y`, `CONFIG_CHECKPOINT_RESTORE=y`) and `ARCH=i386` `W=1` (`kernel/entry/syscall_user_dispatch.o`) — **0 errors, 0 warnings**.
+- **Upstream Linux kselftest `sud_test` (booted live on patched Linux 7.4.0+):** **`12 / 12` passed (`pass:12 fail:0 skip:0 error:0`)**.
+- **`libsud_fastret.so` live Stage 2 Kernel `SYSRETQ` correctness (`SUD_FASTRET_STAGE2=1`):** **`132,428 / 132,428` live Stage 2 trampoline hits + `147` cold fallbacks** across all 12 live suites (GPRs, `XMM0`–`XMM15`, 256-bit AVX `YMM0`–`YMM15`, `MXCSR`, `RFLAGS`/`DF`, `RCX`/`R11`, `0xC0000005` fault safety, `INCLUSIVE_ON`, `0x005a`/`0x0019`, PE64 SSN discovery).
+- **Live QEMU TCG benchmark (20,000 QPC calls on patched Linux 7.4.0+):** Baseline `38,606.1 ns/call` (`772.12 ms`) → Stage 1 `34,124.7 ns/call` (`682.49 ms`) → **LIVE Stage 2 Kernel `SYSRETQ` `1,849.9 ns/call` (`37.00 ms`, `20,000/20,000` Stage 2 hits — 20.9× speedup / -95.2% latency)**.
 
 ## Environment Variables
 

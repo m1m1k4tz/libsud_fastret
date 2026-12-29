@@ -1486,13 +1486,17 @@ static void run_fastpath_only(void)
 int main(int argc, char **argv)
 {
     bool fastpath_only = false;
+    bool stage2_live = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--expect-fastret") == 0) {
             g_expect_fastret = true;
         } else if (strcmp(argv[i], "--fastpath-only") == 0) {
             fastpath_only = true;
+        } else if (strcmp(argv[i], "--stage2-live") == 0) {
+            stage2_live = true;
+            g_expect_fastret = true;
         } else {
-            fprintf(stderr, "Usage: %s [--expect-fastret] [--fastpath-only]\n", argv[0]);
+            fprintf(stderr, "Usage: %s [--expect-fastret] [--fastpath-only] [--stage2-live]\n", argv[0]);
             return 2;
         }
     }
@@ -1514,7 +1518,11 @@ int main(int argc, char **argv)
         test_sigaction_interposition();
         test_reg_flags_xmm_10k();
         test_multi_syscall_and_fallback();
-        test_guard_page_rsp_and_altstack();
+        if (!stage2_live) {
+            test_guard_page_rsp_and_altstack();
+        } else {
+            printf("[SKIP] test_guard_page_rsp_and_altstack (SIGSYS SA_ONSTACK-specific; Stage 2 SYSRETQ stays on caller stack)\n");
+        }
         test_multithreaded_tls_selectors();
         test_avx_ymm_and_mxcsr();
         test_non_sud_sigsys_fallback();
@@ -1525,7 +1533,8 @@ int main(int argc, char **argv)
         test_pe_ssn_auto_discovery();
         test_stage2_kernel_trampoline();
         printf("ALL CORRECTNESS TESTS PASSED (%s mode)\n",
-               g_expect_fastret ? "LD_PRELOAD fast-return" : "baseline/fallback");
+               stage2_live ? "LIVE Stage 2 Kernel SYSRETQ" :
+               (g_expect_fastret ? "LD_PRELOAD fast-return" : "baseline/fallback"));
     }
 
     stack_t dis = { .ss_flags = SS_DISABLE };

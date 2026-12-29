@@ -86,6 +86,7 @@ extern const char sud_safe_r64_insn[];
 extern const char sud_safe_w64_insn[];
 extern const char sud_safe_w32_insn[];
 extern const char sud_safe_access_fault[];
+extern void sud_save_fpu_state(void *buf64, uint64_t xcr0_mask);
 
 /* Real libc function pointers */
 static int (*real_prctl)(int, unsigned long, unsigned long, unsigned long, unsigned long);
@@ -135,6 +136,7 @@ static bool g_enable_stats = false;
 static bool g_enable_fastret = true;
 static bool g_try_stage2 = false;
 static uint16_t g_user_cs64 = 0x33; /* Captured dynamically in constructor */
+static uint64_t g_xcr0_mask = 0;    /* Detected OSXSAVE XCR0 mask (x87/SSE/AVX/AVX-512) */
 
 static inline bool is_valid_user_addr(const void *p, size_t len)
 {
@@ -526,13 +528,17 @@ struct sud_dispatch_result sud_stage2_dispatch(uint64_t nr,
 }
 
 /*
- * Stage 2 cold/unhandled Nt* syscall fallback: synthesize ucontext_t + siginfo_t
- * for Wine's registered sigsys_handler and exit via sud_fast_return_trampoline
- * (fpregs == NULL so live hardware XMM/YMM/ZMM state is preserved untouched).
+ * Stage 2 cold/unhandled Nt* syscall fallback: save live hardware FPU/SIMD
+ * state into a 64-byte-aligned Linux _fpstate buffer before running glibc/Wine
+ * code, synthesize ucontext_t + siginfo_t for Wine's registered sigsys_handler,
+ * and exit via sud_fast_return_trampoline (restoring full XMM/YMM/ZMM/MXCSR).
  */
 __attribute__((noreturn, visibility("hidden")))
 void sud_stage2_fallback(const greg_t *gregs)
 {
+    uint8_t fpbuf[3072] __attribute__((aligned(64)));
+    sud_save_fpu_state(fpbuf, g_xcr0_mask);
+
     if (g_enable_stats) {
         __atomic_fetch_add(&g_fallback_hits, 1, __ATOMIC_RELAXED);
     }
@@ -549,7 +555,7 @@ void sud_stage2_fallback(const greg_t *gregs)
     uc.uc_mcontext.gregs[REG_RCX] = (greg_t)tls_trampoline.saved_rip;
     uc.uc_mcontext.gregs[REG_EFL] = (greg_t)tls_trampoline.saved_rflags;
     uc.uc_mcontext.gregs[REG_R11] = (greg_t)tls_trampoline.saved_rflags;
-    uc.uc_mcontext.fpregs = NULL;
+    uc.uc_mcontext.fpregs = (fpregset_t)(void *)fpbuf;
 
     siginfo_t si;
     memset(&si, 0, sizeof(si));
@@ -557,6 +563,14 @@ void sud_stage2_fallback(const greg_t *gregs)
     si.si_code      = SYS_USER_DISPATCH;
     si.si_call_addr = (void *)(uintptr_t)tls_trampoline.saved_rip;
     si.si_syscall   = (int)gregs[REG_RAX];
+
+    sigset_t old_mask;
+    bool masked = false;
+    if (__atomic_load_n(&wine_has_fallback_mask, __ATOMIC_ACQUIRE)) {
+        if (sigprocmask(SIG_BLOCK, &wine_fallback_mask, &old_mask) == 0) {
+            masked = true;
+        }
+    }
 
     if (wine_sigsys_act.sa_flags & SA_SIGINFO) {
         if (wine_sigsys_act.sa_sigaction) {
@@ -570,6 +584,10 @@ void sud_stage2_fallback(const greg_t *gregs)
         wine_sigsys_act.sa_handler(SIGSYS);
     } else {
         _exit(128 + SIGSYS);
+    }
+
+    if (masked) {
+        sigprocmask(SIG_SETMASK, &old_mask, NULL);
     }
 
     sud_fast_return_trampoline(&uc.uc_mcontext,
@@ -901,6 +919,16 @@ static void sud_fastret_init(void)
     uint16_t cs = 0;
     __asm__ volatile("movw %%cs, %0" : "=r"(cs));
     g_user_cs64 = cs;
+
+    /* Detect OSXSAVE + XCR0 mask (x87|SSE|AVX|AVX-512 = 0xE7) for Stage 2 cold fallback */
+    uint32_t eax = 1, ebx = 0, ecx = 0, edx = 0;
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    if (ecx & (1U << 27)) {
+        uint32_t xlo = 0, xhi = 0;
+        __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0U));
+        uint64_t xcr0 = ((uint64_t)xhi << 32) | (uint64_t)xlo;
+        g_xcr0_mask = xcr0 & 0xE7ULL; /* Fits comfortably in 3072-byte fpbuf */
+    }
 
     const char *stats_env = getenv("SUD_FASTRET_STATS");
     if (stats_env && stats_env[0] == '1') {

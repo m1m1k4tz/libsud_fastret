@@ -144,6 +144,43 @@ sud_safe_access_fault:
 .size sud_safe_access_fault, .-sud_safe_access_fault
 
 /*
+ * void sud_save_fpu_state(void *buf64, uint64_t xcr0_mask);
+ *
+ * Used ONLY on the Stage 2 cold fallback path (before invoking glibc/Wine C
+ * code that may clobber XMM/YMM/ZMM). Produces a Linux-compatible _fpstate
+ * buffer consumed directly by sud_fast_return_trampoline (xrstor64/fxrstor64).
+ */
+.hidden sud_save_fpu_state
+.globl sud_save_fpu_state
+.type sud_save_fpu_state, @function
+sud_save_fpu_state:
+    test rsi, rsi
+    jz .Ldo_fxsave
+    /* Zero 64-byte XSAVE header at [rdi + 512..575] with pure integer stores */
+    xor eax, eax
+    mov qword ptr [rdi + 512], rax
+    mov qword ptr [rdi + 520], rax
+    mov qword ptr [rdi + 528], rax
+    mov qword ptr [rdi + 536], rax
+    mov qword ptr [rdi + 544], rax
+    mov qword ptr [rdi + 552], rax
+    mov qword ptr [rdi + 560], rax
+    mov qword ptr [rdi + 568], rax
+    mov eax, esi
+    mov rdx, rsi
+    shr rdx, 32
+    xsave64 [rdi]
+    /* Populate Linux sw_reserved.magic1 ("FPXS") and xfeatures for xrstor64 */
+    mov dword ptr [rdi + 464], 0x46505853
+    mov qword ptr [rdi + 472], rsi
+    ret
+.Ldo_fxsave:
+    fxsave64 [rdi]
+    mov dword ptr [rdi + 464], 0
+    ret
+.size sud_save_fpu_state, .-sud_save_fpu_state
+
+/*
  * Stage 2 User-Space Kernel-Arrival Trampoline (PR_SYS_DISPATCH_TRAMPOLINE_ON)
  * Exported as both `__sud_kernel_trampoline` and `__wine_sud_kernel_trampoline`.
  *

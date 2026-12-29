@@ -1,43 +1,46 @@
-From 11885acd09016a7543c71944f41a93795f9743d8 Mon Sep 17 00:00:00 2001
+From 937d28984b0b8dbbb8a510f6c71820acaa9f1c5f Mon Sep 17 00:00:00 2001
 From: Alexander Arnold <alexanderjarnold@icloud.com>
-Date: Tue, 29 Dec 2026 12:53:17 +0000
-Subject: [PATCH RFC v3 3/3] selftests/sud, docs: add PR_SYS_DISPATCH_TRAMPOLINE_ON
+Date: Tue, 29 Dec 2026 13:11:07 +0000
+Subject: [PATCH RFC v4 3/3] selftests/sud, docs: add PR_SYS_DISPATCH_TRAMPOLINE_ON
  tests and docs
 
 Add kselftest coverage in sud_test.c for PR_SYS_DISPATCH_TRAMPOLINE_ON:
 - trampoline_bad_param: validates NULL/unmapped control blocks, non-zero
   reserved fields, invalid flags, NULL-page/non-canonical trampoline_rip,
   bad selector_ptr, and range overflow checks.
-- trampoline_ptrace_eopnotsupp: verifies GET_SYSCALL_USER_DISPATCH_CONFIG
-  returns -EOPNOTSUPP while trampoline mode is active and
-  SET_SYSCALL_USER_DISPATCH_CONFIG rejects PR_SYS_DISPATCH_TRAMPOLINE_ON
-  with -EINVAL.
+- trampoline_ptrace_config: verifies legacy 32-byte GET/SET returns
+  -EOPNOTSUPP / -EINVAL while trampoline mode is active, and verifies
+  48-byte struct ptrace_sud_config_v2 CRIU checkpoint, disarm, and
+  restore round-trip with live trampoline dispatch in the tracee.
 - trampoline_fork_reset: verifies fork() clears trampoline state in the
   child.
 - trampoline_dispatch_and_return (x86-64): verifies zero-SIGSYS SYSRETQ
   dispatch, selector auto-ALLOW on arrival, RAX/RCX ABI, and live XMM0
   preservation across kernel entry/exit.
+- trampoline_async_signal_no_restart (x86-64): verifies pending
+  SA_RESTART SIGALRM signals during RAX == -512 (-ERESTARTSYS) do not
+  rewind trampoline_rip by 2 bytes.
 
 All new tests probe support first and cleanly SKIP on older kernels,
 architectures without trampoline support, or x86-64 tasks with CET User
 Shadow Stack enabled.
 
 Also document PR_SYS_DISPATCH_TRAMPOLINE_ON, struct
-syscall_user_dispatch_trampoline, x86-64 SYSRETQ register semantics,
-ptrace behavior, and fork()/execve() reset in
+syscall_user_dispatch_trampoline, struct ptrace_sud_config_v2, x86-64
+SYSRETQ register semantics, and fork()/execve() reset in
 Documentation/admin-guide/syscall-user-dispatch.rst.
 
 Signed-off-by: Alexander Arnold <alexanderjarnold@icloud.com>
 ---
- .../admin-guide/syscall-user-dispatch.rst     |  47 ++-
- .../syscall_user_dispatch/sud_test.c          | 284 ++++++++++++++++++
- 2 files changed, 330 insertions(+), 1 deletion(-)
+ .../admin-guide/syscall-user-dispatch.rst     |  50 ++-
+ .../syscall_user_dispatch/sud_test.c          | 417 ++++++++++++++++++
+ 2 files changed, 466 insertions(+), 1 deletion(-)
 
 diff --git a/Documentation/admin-guide/syscall-user-dispatch.rst b/Documentation/admin-guide/syscall-user-dispatch.rst
-index c1768d9..d97a26a 100644
+index c1768d9..968eb08 100644
 --- a/Documentation/admin-guide/syscall-user-dispatch.rst
 +++ b/Documentation/admin-guide/syscall-user-dispatch.rst
-@@ -82,6 +82,51 @@ Additionally, a tasks syscall user dispatch configuration can be peeked
+@@ -82,6 +82,54 @@ Additionally, a tasks syscall user dispatch configuration can be peeked
  and poked via the PTRACE_(GET|SET)_SYSCALL_USER_DISPATCH_CONFIG ptrace
  requests. This is useful for checkpoint/restart software.
  
@@ -77,29 +80,32 @@ index c1768d9..d97a26a 100644
 +  constructing a ``SIGSYS`` frame or clearing FPU/AVX/AVX-512 register state.
 +
 +If any hardware ``SYSRETQ`` precondition is not met (for example single-step
-+``TF``/``RF``, 32-bit compat or x32 syscalls, or CET SHSTK enabled after
++``TF``/``RF``, 32-bit compat syscalls, or CET SHSTK enabled after
 +registration), the kernel transparently falls back to standard ``SIGSYS``
 +delivery.
 +
-+``PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG`` rejects
-+``PR_SYS_DISPATCH_TRAMPOLINE_ON`` with ``-EINVAL``, and
++Legacy 32-byte ``PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG`` rejects
++``PR_SYS_DISPATCH_TRAMPOLINE_ON`` with ``-EINVAL``, and 32-byte
 +``PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG`` returns ``-EOPNOTSUPP`` while
-+trampoline mode is active on the tracee.
++trampoline mode is active on the tracee.  Checkpoint/restore tools such as
++CRIU may pass ``sizeof(struct ptrace_sud_config_v2)`` (48 bytes, adding
++``trampoline_tls`` and ``trampoline_rip``) to both ptrace requests to inspect
++and restore ``PR_SYS_DISPATCH_TRAMPOLINE_ON`` state directly.
 +
  Security Notes
  --------------
  
-@@ -96,4 +141,4 @@ address and modify the selector value.  If the use case requires any
+@@ -96,4 +144,4 @@ address and modify the selector value.  If the use case requires any
  kind of security sandboxing, Seccomp should be used instead.
  
  Any fork or exec of the existing process resets the mechanism to
 -PR_SYS_DISPATCH_OFF.
 +PR_SYS_DISPATCH_OFF and clears any registered trampoline control block.
 diff --git a/tools/testing/selftests/syscall_user_dispatch/sud_test.c b/tools/testing/selftests/syscall_user_dispatch/sud_test.c
-index b855c60..3b201a8 100644
+index b855c60..158a052 100644
 --- a/tools/testing/selftests/syscall_user_dispatch/sud_test.c
 +++ b/tools/testing/selftests/syscall_user_dispatch/sud_test.c
-@@ -6,12 +6,17 @@
+@@ -6,12 +6,18 @@
   */
  
  #define _GNU_SOURCE
@@ -108,6 +114,7 @@ index b855c60..3b201a8 100644
 +#include <sys/ptrace.h>
  #include <sys/sysinfo.h>
  #include <sys/syscall.h>
++#include <sys/time.h>
 +#include <sys/wait.h>
  #include <signal.h>
  #include <stdbool.h>
@@ -117,7 +124,7 @@ index b855c60..3b201a8 100644
  
  #include <asm/unistd.h>
  #include "kselftest_harness.h"
-@@ -28,6 +33,31 @@
+@@ -28,6 +34,40 @@
  # define PR_SYS_DISPATCH_INCLUSIVE_ON	2
  #endif
  
@@ -146,10 +153,19 @@ index b855c60..3b201a8 100644
 +	__u64 len;
 +};
 +
++struct sud_ptrace_config_v2 {
++	__u64 mode;
++	__u64 selector;
++	__u64 offset;
++	__u64 len;
++	__u64 trampoline_tls;
++	__u64 trampoline_rip;
++};
++
  #ifndef SYS_USER_DISPATCH
  # define SYS_USER_DISPATCH	2
  #endif
-@@ -377,4 +407,258 @@ TEST(dispatch_range)
+@@ -377,4 +417,381 @@ TEST(dispatch_range)
  	SYSCALL_DISPATCH_OFF(glob_sel);
  }
  
@@ -239,10 +255,46 @@ index b855c60..3b201a8 100644
 +	prctl_valid(_metadata, PR_SYS_DISPATCH_OFF, 0, 0, NULL);
 +}
 +
-+TEST(trampoline_ptrace_eopnotsupp)
++#ifdef __x86_64__
++struct syscall_user_dispatch_trampoline tramp_cb;
++unsigned long tramp_hits;
++unsigned long tramp_seen_rax;
++unsigned long tramp_seen_rcx;
++unsigned char tramp_seen_sel;
++static sig_atomic_t tramp_sigalrm_hits;
++
++static void handle_tramp_sigalrm(int sig)
 +{
++	(void)sig;
++	SYSCALL_DISPATCH_OFF(glob_sel);
++	tramp_sigalrm_hits++;
++}
++
++static __attribute__((naked)) void sud_test_trampoline(void)
++{
++	__asm__ volatile("incq tramp_hits(%rip)\n\t"
++			 "movq %rax, tramp_seen_rax(%rip)\n\t"
++			 "movq %rcx, tramp_seen_rcx(%rip)\n\t"
++			 "movq tramp_cb+8(%rip), %rcx\n\t"
++			 "movzbl (%rcx), %eax\n\t"
++			 "movb %al, tramp_seen_sel(%rip)\n\t"
++			 "movb $1, (%rcx)\n\t"
++			 "movq tramp_cb+16(%rip), %rcx\n\t"
++			 "movq tramp_cb+24(%rip), %r11\n\t"
++			 "movl $0x1337c0de, %eax\n\t"
++			 "jmp *%rcx\n\t");
++}
++#endif
++
++TEST(trampoline_ptrace_config)
++{
++#ifdef __x86_64__
++	unsigned long valid_rip = (uintptr_t)&sud_test_trampoline;
++#else
 +	unsigned long valid_rip = (uintptr_t)&setup_sigsys_handler;
++#endif
 +	struct sud_ptrace_config pcfg;
++	struct sud_ptrace_config_v2 pcfg2, saved2;
 +	pid_t pid;
 +	int status;
 +	long ret;
@@ -254,26 +306,46 @@ index b855c60..3b201a8 100644
 +	ASSERT_GE(pid, 0);
 +
 +	if (pid == 0) {
-+		struct syscall_user_dispatch_trampoline cfg = {
-+			.flags = PR_SYS_DISPATCH_EXCLUSIVE_ON,
-+			.selector_ptr = (uintptr_t)&glob_sel,
-+			.trampoline_rip = valid_rip,
-+		};
++#ifdef __x86_64__
++		struct syscall_user_dispatch_trampoline *cb = &tramp_cb;
++		unsigned long sret;
++#else
++		struct syscall_user_dispatch_trampoline local_cb;
++		struct syscall_user_dispatch_trampoline *cb = &local_cb;
++#endif
++
++		memset(cb, 0, sizeof(*cb));
++		cb->flags = PR_SYS_DISPATCH_EXCLUSIVE_ON;
++		cb->selector_ptr = (uintptr_t)&glob_sel;
++		cb->trampoline_rip = valid_rip;
 +
 +		SYSCALL_DISPATCH_OFF(glob_sel);
 +		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
 +			_exit(2);
 +		if (prctl(PR_SET_SYSCALL_USER_DISPATCH,
-+			  PR_SYS_DISPATCH_TRAMPOLINE_ON, 0, 0, &cfg) != 0)
++			  PR_SYS_DISPATCH_TRAMPOLINE_ON, 0, 0, cb) != 0)
 +			_exit(3);
 +		raise(SIGSTOP);
++
++#ifdef __x86_64__
++		/* Verify CRIU-restored trampoline actually dispatches */
++		tramp_hits = 0;
++		SYSCALL_DISPATCH_ON(glob_sel);
++		__asm__ volatile("syscall\n\t"
++				 : "=a"(sret)
++				 : "a"((unsigned long)MAGIC_SYSCALL_1)
++				 : "rcx", "r11", "memory");
++		SYSCALL_DISPATCH_OFF(glob_sel);
++		if (sret != 0x1337c0deUL || tramp_hits != 1)
++			_exit(4);
++#endif
 +		_exit(0);
 +	}
 +
 +	ASSERT_EQ(pid, waitpid(pid, &status, 0));
 +	ASSERT_TRUE(WIFSTOPPED(status));
 +
-+	/* GET_CONFIG must fail with -EOPNOTSUPP while trampoline is active */
++	/* Legacy 32-byte GET_CONFIG must fail with -EOPNOTSUPP */
 +	memset(&pcfg, 0, sizeof(pcfg));
 +	errno = 0;
 +	ret = ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
@@ -281,7 +353,7 @@ index b855c60..3b201a8 100644
 +	EXPECT_EQ(-1, ret);
 +	EXPECT_EQ(EOPNOTSUPP, errno);
 +
-+	/* SET_CONFIG must reject PR_SYS_DISPATCH_TRAMPOLINE_ON with -EINVAL */
++	/* Legacy 32-byte SET_CONFIG must reject TRAMPOLINE_ON with -EINVAL */
 +	memset(&pcfg, 0, sizeof(pcfg));
 +	pcfg.mode = PR_SYS_DISPATCH_TRAMPOLINE_ON;
 +	errno = 0;
@@ -289,6 +361,33 @@ index b855c60..3b201a8 100644
 +		     (void *)sizeof(pcfg), &pcfg);
 +	EXPECT_EQ(-1, ret);
 +	EXPECT_EQ(EINVAL, errno);
++
++	/* Extended 48-byte GET_CONFIG returns full trampoline metadata */
++	memset(&saved2, 0, sizeof(saved2));
++	ret = ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
++		     (void *)sizeof(saved2), &saved2);
++	ASSERT_EQ(0, ret);
++	EXPECT_EQ((__u64)PR_SYS_DISPATCH_TRAMPOLINE_ON, saved2.mode);
++	EXPECT_EQ((uintptr_t)&glob_sel, saved2.selector);
++	EXPECT_EQ(valid_rip, saved2.trampoline_rip);
++	EXPECT_NE(0ULL, saved2.trampoline_tls);
++
++	/* Disarm via v2 SET_CONFIG, verify OFF, then restore via v2 SET_CONFIG */
++	memset(&pcfg2, 0, sizeof(pcfg2));
++	pcfg2.mode = PR_SYS_DISPATCH_OFF;
++	ASSERT_EQ(0, ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid,
++			    (void *)sizeof(pcfg2), &pcfg2));
++
++	memset(&pcfg2, 0, sizeof(pcfg2));
++	ASSERT_EQ(0, ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
++			    (void *)sizeof(pcfg2), &pcfg2));
++	EXPECT_EQ((__u64)PR_SYS_DISPATCH_OFF, pcfg2.mode);
++	EXPECT_EQ(0ULL, pcfg2.trampoline_tls);
++	EXPECT_EQ(0ULL, pcfg2.trampoline_rip);
++
++	/* Restore saved trampoline state (CRIU restore flow) */
++	ASSERT_EQ(0, ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid,
++			    (void *)sizeof(saved2), &saved2));
 +
 +	ptrace(PTRACE_CONT, pid, NULL, NULL);
 +	ASSERT_EQ(pid, waitpid(pid, &status, 0));
@@ -335,27 +434,6 @@ index b855c60..3b201a8 100644
 +}
 +
 +#ifdef __x86_64__
-+struct syscall_user_dispatch_trampoline tramp_cb;
-+unsigned long tramp_hits;
-+unsigned long tramp_seen_rax;
-+unsigned long tramp_seen_rcx;
-+unsigned char tramp_seen_sel;
-+
-+static __attribute__((naked)) void sud_test_trampoline(void)
-+{
-+	__asm__ volatile("incq tramp_hits(%rip)\n\t"
-+			 "movq %rax, tramp_seen_rax(%rip)\n\t"
-+			 "movq %rcx, tramp_seen_rcx(%rip)\n\t"
-+			 "movq tramp_cb+8(%rip), %rcx\n\t"
-+			 "movzbl (%rcx), %eax\n\t"
-+			 "movb %al, tramp_seen_sel(%rip)\n\t"
-+			 "movb $1, (%rcx)\n\t"
-+			 "movq tramp_cb+16(%rip), %rcx\n\t"
-+			 "movq tramp_cb+24(%rip), %r11\n\t"
-+			 "movl $0x1337c0de, %eax\n\t"
-+			 "jmp *%rcx\n\t");
-+}
-+
 +TEST(trampoline_dispatch_and_return)
 +{
 +	uint64_t xmm_in[2] = { 0x1122334455667788ULL, 0x99aabbccddeeff00ULL };
@@ -404,6 +482,67 @@ index b855c60..3b201a8 100644
 +
 +	ASSERT_EQ(0, prctl(PR_SET_SYSCALL_USER_DISPATCH,
 +			   PR_SYS_DISPATCH_OFF, 0, 0, 0));
++}
++
++TEST(trampoline_async_signal_no_restart)
++{
++	struct sigaction sa;
++	struct itimerval it;
++	unsigned long erestartsys_nr = (unsigned long)-512L;
++	unsigned long i;
++
++	if (!probe_trampoline_support(_metadata, (uintptr_t)&sud_test_trampoline))
++		return;
++
++	memset(&sa, 0, sizeof(sa));
++	sa.sa_handler = handle_tramp_sigalrm;
++	sa.sa_flags = SA_RESTART;
++	ASSERT_EQ(0, sigaction(SIGALRM, &sa, NULL));
++
++	memset(&tramp_cb, 0, sizeof(tramp_cb));
++	tramp_cb.flags = PR_SYS_DISPATCH_EXCLUSIVE_ON;
++	tramp_cb.selector_ptr = (uintptr_t)&glob_sel;
++	tramp_cb.trampoline_rip = (uintptr_t)&sud_test_trampoline;
++	tramp_hits = 0;
++	tramp_seen_rax = 0;
++	tramp_sigalrm_hits = 0;
++
++	SYSCALL_DISPATCH_OFF(glob_sel);
++	ASSERT_EQ(0, prctl(PR_SET_SYSCALL_USER_DISPATCH,
++			   PR_SYS_DISPATCH_TRAMPOLINE_ON, 0, 0, &tramp_cb));
++
++	/*
++	 * Arm a periodic SA_RESTART SIGALRM while trapping RAX == -512
++	 * (-ERESTARTSYS). Because the kernel clears orig_ax = -1 after
++	 * syscall_rollback(), pending async signals must not rewind
++	 * trampoline_rip by 2 bytes.
++	 */
++	memset(&it, 0, sizeof(it));
++	it.it_interval.tv_usec = 200;
++	it.it_value.tv_usec = 200;
++	ASSERT_EQ(0, setitimer(ITIMER_REAL, &it, NULL));
++
++	for (i = 0; i < 4000; i++) {
++		unsigned long ret;
++
++		SYSCALL_DISPATCH_ON(glob_sel);
++		__asm__ volatile("syscall\n\t"
++				 : "=a"(ret)
++				 : "a"(erestartsys_nr)
++				 : "rcx", "r11", "memory");
++		EXPECT_TRUE(ret == 0x1337c0deUL ||
++			    ret == (unsigned long)-ENOSYS);
++	}
++	SYSCALL_DISPATCH_OFF(glob_sel);
++
++	memset(&it, 0, sizeof(it));
++	ASSERT_EQ(0, setitimer(ITIMER_REAL, &it, NULL));
++	ASSERT_EQ(0, prctl(PR_SET_SYSCALL_USER_DISPATCH,
++			   PR_SYS_DISPATCH_OFF, 0, 0, 0));
++
++	EXPECT_GT(tramp_hits, 2000UL);
++	EXPECT_EQ(erestartsys_nr, tramp_seen_rax);
++	EXPECT_GT(tramp_sigalrm_hits, 0);
 +}
 +#endif
 +

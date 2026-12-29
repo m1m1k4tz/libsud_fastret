@@ -1,8 +1,7 @@
-From 07d4ac0af474d55b200d04944290c627ef032364 Mon Sep 17 00:00:00 2001
+From 8a0e920fc422757d1dde24d66b1dca8cf7c3bbf1 Mon Sep 17 00:00:00 2001
 From: Alexander Arnold <alexanderjarnold@icloud.com>
-Date: Tue, 29 Dec 2026 12:50:48 +0000
-Subject: [PATCH RFC v3 2/3] x86/entry: implement SUD SYSRETQ trampoline
- dispatch
+Date: Tue, 29 Dec 2026 13:08:31 +0000
+Subject: [PATCH RFC v4 2/3] x86/entry: implement SUD SYSRETQ trampoline dispatch
 
 Implement arch_validate_sud_trampoline_rip() and
 arch_syscall_user_dispatch_trampoline() out-of-line in
@@ -12,9 +11,10 @@ CONFIG_SYSCALL_USER_DISPATCH enabled.
 When a blocked 64-bit native syscall traps under
 PR_SYS_DISPATCH_TRAMPOLINE_ON:
 1. Validate hardware SYSRETQ preconditions (regs->cs == __USER_CS,
-   regs->ss == __USER_DS, !in_ia32_syscall(), !in_x32_syscall(),
-   !shstk_is_enabled(), and TF/RF clear); otherwise fall back to
-   standard SIGSYS delivery.
+   regs->ss == __USER_DS, !in_ia32_syscall(), !shstk_is_enabled(),
+   and TF/RF clear); otherwise fall back to standard SIGSYS delivery.
+   (Do not check in_x32_syscall(), which inspects orig_ax bit 30 and
+   would falsely reject foreign syscall numbers with bit 30 set.)
 2. Write the exact return RIP (syscall + 2) and RFLAGS into the
    per-thread struct syscall_user_dispatch_trampoline control block and
    clear *selector = SYSCALL_DISPATCH_FILTER_ALLOW (using untagged_addr()
@@ -27,15 +27,15 @@ PR_SYS_DISPATCH_TRAMPOLINE_ON:
    so do_syscall_64() exits directly via hardware SYSRETQ with zero
    SIGSYS frame setup and zero FPU/AVX/AVX-512 state clearing.
 
-Keeping the x86-64 implementation out-of-line in arch/x86/entry/sud.c
-avoids adding uaccess/signal header dependencies to
-arch/x86/include/asm/syscall.h.
+arch_validate_sud_trampoline_rip() inspects the target task's CET User
+Shadow Stack feature bit (ARCH_SHSTK_SHSTK) so both prctl() and
+cross-task CRIU ptrace restore reject trampoline mode on SHSTK tasks.
 
 Signed-off-by: Alexander Arnold <alexanderjarnold@icloud.com>
 ---
  arch/x86/entry/Makefile |  4 ++
- arch/x86/entry/sud.c    | 93 +++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 97 insertions(+)
+ arch/x86/entry/sud.c    | 98 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 102 insertions(+)
  create mode 100644 arch/x86/entry/sud.c
 
 diff --git a/arch/x86/entry/Makefile b/arch/x86/entry/Makefile
@@ -52,10 +52,10 @@ index 83b4762..239f551 100644
 +endif
 diff --git a/arch/x86/entry/sud.c b/arch/x86/entry/sud.c
 new file mode 100644
-index 0000000..f65a687
+index 0000000..1c4ed1c
 --- /dev/null
 +++ b/arch/x86/entry/sud.c
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,98 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * x86-64 Syscall User Dispatch (SUD) zero-SIGSYS SYSRETQ trampoline support.
@@ -70,6 +70,7 @@ index 0000000..f65a687
 +#include <linux/uaccess.h>
 +
 +#include <asm/page_types.h>
++#include <asm/prctl.h>
 +#include <asm/processor-flags.h>
 +#include <asm/ptrace.h>
 +#include <asm/segment.h>
@@ -77,7 +78,8 @@ index 0000000..f65a687
 +#include <asm/syscall.h>
 +#include <asm/thread_info.h>
 +
-+int arch_validate_sud_trampoline_rip(unsigned long rip)
++int arch_validate_sud_trampoline_rip(struct task_struct *task,
++				     unsigned long rip)
 +{
 +	/*
 +	 * CET User Shadow Stack requires kernel-maintained shadow stack
@@ -85,8 +87,10 @@ index 0000000..f65a687
 +	 * trampoline registration when SHSTK is active so userspace stays
 +	 * on standard SIGSYS delivery.
 +	 */
-+	if (shstk_is_enabled())
++#ifdef CONFIG_X86_USER_SHADOW_STACK
++	if (task->thread.features & ARCH_SHSTK_SHSTK)
 +		return -EOPNOTSUPP;
++#endif
 +
 +	/*
 +	 * Enforce runtime canonical user bounds (4-level or LA57) and
@@ -104,19 +108,20 @@ index 0000000..f65a687
 +bool arch_syscall_user_dispatch_trampoline(struct syscall_user_dispatch *sd,
 +					   struct pt_regs *regs)
 +{
-+	struct syscall_user_dispatch_trampoline __user *tls = sd->trampoline_tls;
++	struct syscall_user_dispatch_trampoline __user *tls =
++		untagged_addr(sd->trampoline_tls);
 +	unsigned long saved_rip = instruction_pointer(regs);
 +	unsigned long saved_rflags = regs->flags;
 +
 +	/*
 +	 * Fall back to standard SIGSYS delivery for 32-bit/compat CS/SS,
-+	 * x32, CET User Shadow Stack enabled after registration, or when
++	 * CET User Shadow Stack enabled after registration, or when
 +	 * single-step (TF) / resume (RF) flags require a real trap and
 +	 * cannot exit via hardware SYSRETQ.
 +	 */
 +	if (unlikely(regs->cs != __USER_CS ||
 +		     regs->ss != __USER_DS ||
-+		     in_ia32_syscall() || in_x32_syscall() ||
++		     in_ia32_syscall() ||
 +		     shstk_is_enabled() ||
 +		     (saved_rflags & (X86_EFLAGS_TF | X86_EFLAGS_RF))))
 +		return false;

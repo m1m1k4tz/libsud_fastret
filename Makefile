@@ -21,6 +21,9 @@ test: libsud_fastret.so test_correctness
 verify: libsud_fastret.so test_correctness
 	bash tests/verify_e2e.sh
 
+verify-kernel: all
+	bash tests/verify_kernel_e2e.sh
+
 bench: libsud_fastret.so bench_sud
 	@echo "=== 1. Baseline: Stock Wine-style SUD (SIGSYS + rt_sigreturn) ==="
 	./bench_sud 500000
@@ -34,4 +37,4 @@ bench: libsud_fastret.so bench_sud
 clean:
 	rm -f libsud_fastret.so bench_sud test_correctness
 
-.PHONY: all test verify bench clean
+.PHONY: all test verify verify-kernel bench clean
