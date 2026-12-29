@@ -233,4 +233,73 @@ sud_probe_guard_page:
     ret
 .size sud_probe_guard_page, .-sud_probe_guard_page
 
+/*
+ * struct sysretq_result {
+ *   uint64_t rax_out;    // +0
+ *   uint64_t rcx_out;    // +8  (must equal pe_stub + 2: exact return_RIP)
+ *   uint64_t r11_out;    // +16 (must equal saved_RFLAGS)
+ *   uint64_t rflags_out; // +24
+ * };
+ * void sud_probe_sysretq(void *pe_stub, uint64_t nr, uint64_t arg1_r10,
+ *                        uint64_t arg2_rdx, uint64_t rflags_in,
+ *                        struct sysretq_result *out);
+ */
+.globl sud_probe_sysretq
+.type sud_probe_sysretq, @function
+sud_probe_sysretq:
+    push rbx
+    mov rbx, r9                     /* rbx = out (callee-saved, survives syscall) */
+    push rdi                        /* [rsp] = pe_stub */
+
+    mov rax, rsi                    /* nr */
+    mov r10, rdx                    /* arg1_r10 */
+    mov rdx, rcx                    /* arg2_rdx */
+
+    push r8                         /* rflags_in */
+    popfq
+
+    call qword ptr [rsp]            /* Invoke `syscall; ret` without clobbering RCX/R11 */
+
+    /* Immediately capture RAX, RCX, R11, and RFLAGS before touching them */
+    mov qword ptr [rbx + 0],  rax
+    mov qword ptr [rbx + 8],  rcx
+    mov qword ptr [rbx + 16], r11
+    pushfq
+    cld
+    pop qword ptr [rbx + 24]
+
+    add rsp, 8
+    pop rbx
+    ret
+.size sud_probe_sysretq, .-sud_probe_sysretq
+
+/*
+ * uint64_t sud_probe_ntqip(void *pe_stub, uint64_t nr, uint64_t handle,
+ *                          uint64_t info_class, void *info_buf,
+ *                          uint64_t info_len, uint32_t *ret_len_out);
+ *
+ * SysV args: rdi=pe_stub, rsi=nr, rdx=handle, rcx=info_class,
+ *            r8=info_buf, r9=info_len, [rsp+8]=ret_len_out
+ * Sets up exact Win64 shadow space + 5th stack arg so [win_rsp + 0x28] == ret_len_out.
+ */
+.globl sud_probe_ntqip
+.type sud_probe_ntqip, @function
+sud_probe_ntqip:
+    push rbp
+    mov rbp, rsp
+    mov rax, qword ptr [rbp + 16]   /* 7th SysV arg: ret_len_out */
+    sub rsp, 48                     /* 32-byte Win64 shadow space + 8-byte arg5 + 8 align */
+    mov qword ptr [rsp + 32], rax   /* [caller_rsp + 0x20] -> [win_rsp + 0x28] after call */
+
+    mov r10, rdx                    /* Win64 arg1 (R10) = handle */
+    mov rdx, rcx                    /* Win64 arg2 (RDX) = info_class */
+    /* r8 = info_buf, r9 = info_len already in place */
+    mov rax, rsi                    /* syscall nr */
+    call rdi                        /* invoke pe_stub (`syscall; ret`) */
+
+    mov rsp, rbp
+    pop rbp
+    ret
+.size sud_probe_ntqip, .-sud_probe_ntqip
+
 .section .note.GNU-stack,"",@progbits

@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/ucontext.h>
 #include <time.h>
 #include <unistd.h>
@@ -26,14 +27,25 @@
 #define SYSCALL_DISPATCH_FILTER_BLOCK 1
 #endif
 
+#ifndef PR_SYS_DISPATCH_EXCLUSIVE_ON
+#define PR_SYS_DISPATCH_EXCLUSIVE_ON 1
+#endif
+#ifndef PR_SYS_DISPATCH_INCLUSIVE_ON
+#define PR_SYS_DISPATCH_INCLUSIVE_ON 2
+#endif
+
 #define WIN64_NtQueryPerformanceCounter 0x0031ULL
 #define WIN64_NtDelayExecution          0x0034ULL
 #define WIN64_NtYieldExecution          0x0046ULL
+#define WIN64_NtQuerySystemTime         0x005aULL
+#define WIN64_NtQueryInformationProcess 0x0019ULL
 #define WIN64_UNKNOWN_SYSCALL           0x0199ULL
 
-#define STATUS_SUCCESS          0x00000000ULL
-#define STATUS_NOT_IMPLEMENTED  0xC0000002ULL
-#define STATUS_ACCESS_VIOLATION 0xC0000005ULL
+#define STATUS_SUCCESS              0x00000000ULL
+#define STATUS_NOT_IMPLEMENTED      0xC0000002ULL
+#define STATUS_INFO_LENGTH_MISMATCH 0xC0000004ULL
+#define STATUS_ACCESS_VIOLATION     0xC0000005ULL
+#define STATUS_PORT_NOT_SET         0xC0000353ULL
 
 #ifndef SYS_USER_DISPATCH
 #define SYS_USER_DISPATCH 2
@@ -120,11 +132,29 @@ _Static_assert(offsetof(struct avx_snapshot, mxcsr_out) == 36, "avx mxcsr_out of
 _Static_assert(offsetof(struct avx_snapshot, ymm_in) == 64, "avx ymm_in offset");
 _Static_assert(offsetof(struct avx_snapshot, ymm_out) == 576, "avx ymm_out offset");
 
+struct sysretq_result {
+    uint64_t rax_out;
+    uint64_t rcx_out;
+    uint64_t r11_out;
+    uint64_t rflags_out;
+};
+
+_Static_assert(offsetof(struct sysretq_result, rax_out) == 0, "sysretq rax_out");
+_Static_assert(offsetof(struct sysretq_result, rcx_out) == 8, "sysretq rcx_out");
+_Static_assert(offsetof(struct sysretq_result, r11_out) == 16, "sysretq r11_out");
+_Static_assert(offsetof(struct sysretq_result, rflags_out) == 24, "sysretq rflags_out");
+
 extern void sud_probe_syscall(struct reg_snapshot *snap, void *pe_stub);
 extern void sud_probe_avx_syscall(struct avx_snapshot *snap, void *pe_stub);
 extern uint64_t sud_probe_guard_page(void *pe_stub, uint64_t nr,
                                      uint64_t arg1_r10, uint64_t arg2_rdx,
                                      void *page_boundary_rsp);
+extern void sud_probe_sysretq(void *pe_stub, uint64_t nr, uint64_t arg1_r10,
+                              uint64_t arg2_rdx, uint64_t rflags_in,
+                              struct sysretq_result *out);
+extern uint64_t sud_probe_ntqip(void *pe_stub, uint64_t nr, uint64_t handle,
+                                uint64_t info_class, void *info_buf,
+                                uint64_t info_len, uint32_t *ret_len_out);
 
 /* Direct declaration of glibc's internal strong symbol alias for sigaction */
 extern int __sigaction(int signum, const struct sigaction *act, struct sigaction *oldact);
@@ -237,6 +267,58 @@ static void mock_wine_sigsys_handler(int sig, siginfo_t *info, void *ucontext_vo
     }
     case WIN64_NtYieldExecution: {
         gregs[REG_RAX] = (greg_t)STATUS_SUCCESS;
+        break;
+    }
+    case WIN64_NtQuerySystemTime: {
+        uint64_t *out_time = (uint64_t *)arg1;
+        if (!out_time) {
+            gregs[REG_RAX] = (greg_t)STATUS_ACCESS_VIOLATION;
+        } else {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            *out_time = ((uint64_t)ts.tv_sec + 11644473600ULL) * 10000000ULL +
+                        (uint64_t)(ts.tv_nsec / 100);
+            gregs[REG_RAX] = (greg_t)STATUS_SUCCESS;
+        }
+        break;
+    }
+    case WIN64_NtQueryInformationProcess: {
+        uint64_t handle = arg1;
+        uint32_t cls    = (uint32_t)arg2;
+        void *buf       = (void *)(uintptr_t)gregs[REG_R8];
+        uint32_t len    = (uint32_t)gregs[REG_R9];
+        uint64_t win_rsp = (uint64_t)gregs[REG_RSP];
+        uint32_t *ret_len = *(uint32_t **)(uintptr_t)(win_rsp + 0x28ULL);
+
+        if (handle != (uint64_t)-1) {
+            gregs[REG_RAX] = (greg_t)STATUS_NOT_IMPLEMENTED;
+        } else if (cls == 7U) {
+            if (len != 8U) {
+                gregs[REG_RAX] = (greg_t)STATUS_INFO_LENGTH_MISMATCH;
+            } else {
+                *(uint64_t *)buf = 0ULL;
+                if (ret_len) *ret_len = 8U;
+                gregs[REG_RAX] = (greg_t)STATUS_SUCCESS;
+            }
+        } else if (cls == 0x1eU) {
+            if (len != 8U) {
+                gregs[REG_RAX] = (greg_t)STATUS_INFO_LENGTH_MISMATCH;
+            } else {
+                *(uint64_t *)buf = 0ULL;
+                if (ret_len) *ret_len = 8U;
+                gregs[REG_RAX] = (greg_t)STATUS_PORT_NOT_SET;
+            }
+        } else if (cls == 0x1fU) {
+            if (len != 4U) {
+                gregs[REG_RAX] = (greg_t)STATUS_INFO_LENGTH_MISMATCH;
+            } else {
+                *(uint32_t *)buf = 1U;
+                if (ret_len) *ret_len = 4U;
+                gregs[REG_RAX] = (greg_t)STATUS_SUCCESS;
+            }
+        } else {
+            gregs[REG_RAX] = (greg_t)STATUS_NOT_IMPLEMENTED;
+        }
         break;
     }
     case WIN64_UNKNOWN_SYSCALL: {
@@ -803,6 +885,407 @@ static void test_non_sud_sigsys_fallback(void)
     printf("[PASS] test_non_sud_sigsys_fallback (SI_USER SIGSYS cleanly delegated without corrupting SUD state)\n");
 }
 
+/* Test 8: Bare-metal AMD64 SYSRETQ register hygiene (RCX == return_RIP, R11 == saved_RFLAGS) */
+static void test_sysretq_register_hygiene(void)
+{
+    enable_thread_sud();
+    tls_fallback_hits = 0;
+
+    int64_t qpc = 0, freq = 0;
+    struct sysretq_result res;
+    uint64_t expected_rip = (uintptr_t)g_pe_stub + 2ULL; /* right after `0f 05` */
+
+    static const uint64_t test_flags[4] = {
+        0x0002ULL,
+        0x0002ULL | 0x0001ULL | 0x0040ULL,             /* CF | ZF */
+        0x0002ULL | 0x0080ULL | 0x0400ULL | 0x0800ULL, /* SF | DF | OF */
+        0x0002ULL | ARITH_DF_RFLAGS_MASK
+    };
+
+    tls_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+    for (int i = 0; i < 4; i++) {
+        memset(&res, 0, sizeof(res));
+        sud_probe_sysretq(g_pe_stub, WIN64_NtQueryPerformanceCounter,
+                          (uint64_t)(uintptr_t)&qpc, (uint64_t)(uintptr_t)&freq,
+                          test_flags[i], &res);
+        CHECK(res.rax_out == STATUS_SUCCESS && qpc > 0 && freq == 10000000LL,
+              "sysretq QPC failed (status=0x%lx)", (unsigned long)res.rax_out);
+        CHECK(tls_selector == SYSCALL_DISPATCH_FILTER_BLOCK, "lost BLOCK in sysretq test");
+
+        if (g_expect_fastret) {
+            CHECK(res.rcx_out == expected_rip,
+                  "SYSRETQ RCX hygiene failed: got 0x%lx, expected return_RIP 0x%lx",
+                  (unsigned long)res.rcx_out, (unsigned long)expected_rip);
+            CHECK((res.r11_out & ARITH_DF_RFLAGS_MASK) == (test_flags[i] & ARITH_DF_RFLAGS_MASK),
+                  "SYSRETQ R11 hygiene failed: got 0x%lx, expected RFLAGS 0x%lx",
+                  (unsigned long)(res.r11_out & ARITH_DF_RFLAGS_MASK),
+                  (unsigned long)(test_flags[i] & ARITH_DF_RFLAGS_MASK));
+            CHECK((res.rflags_out & ARITH_DF_RFLAGS_MASK) == (test_flags[i] & ARITH_DF_RFLAGS_MASK),
+                  "SYSRETQ RFLAGS mismatch");
+        }
+    }
+    tls_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+
+    if (g_expect_fastret) {
+        CHECK(tls_fallback_hits == 0, "sysretq test saw %lu fallbacks", (unsigned long)tls_fallback_hits);
+    }
+
+    disable_thread_sud();
+    printf("[PASS] test_sysretq_register_hygiene (RCX == return_RIP, R11 == saved_RFLAGS, 0 pointer leak)\n");
+}
+
+/* Test 9: Fault-safe user pointer access (PROT_NONE, 0xdeadbeef, PROT_READ -> STATUS_ACCESS_VIOLATION) */
+static void test_fault_safe_bad_pointers(void)
+{
+    if (!g_expect_fastret) {
+        printf("[SKIP] test_fault_safe_bad_pointers (requires LD_PRELOAD fast-return __ex_table)\n");
+        return;
+    }
+
+    size_t page_sz = (size_t)sysconf(_SC_PAGESIZE);
+    void *prot_none_page = mmap(NULL, page_sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *prot_read_page = mmap(NULL, page_sz, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(prot_none_page != MAP_FAILED && prot_read_page != MAP_FAILED, "mmap fault pages failed");
+
+    void *bad_unmapped = (void *)(uintptr_t)0xdeadbeefULL;
+    int64_t qpc = 0;
+
+    enable_thread_sud();
+    tls_fallback_hits = 0;
+    tls_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+
+    struct reg_snapshot snap;
+
+    /* 9a. NtQueryPerformanceCounter with PROT_NONE, 0xdeadbeef, PROT_READ */
+    fill_pattern_snap(&snap, 1, WIN64_NtQueryPerformanceCounter, (uint64_t)(uintptr_t)prot_none_page, 0);
+    sud_probe_syscall(&snap, g_pe_stub);
+    CHECK(snap.rax_out == STATUS_ACCESS_VIOLATION, "QPC(PROT_NONE) got 0x%lx", (unsigned long)snap.rax_out);
+    verify_preserved_state(&snap, 1, "fault_qpc_protnone");
+
+    fill_pattern_snap(&snap, 2, WIN64_NtQueryPerformanceCounter, (uint64_t)(uintptr_t)bad_unmapped, 0);
+    sud_probe_syscall(&snap, g_pe_stub);
+    CHECK(snap.rax_out == STATUS_ACCESS_VIOLATION, "QPC(0xdeadbeef) got 0x%lx", (unsigned long)snap.rax_out);
+    verify_preserved_state(&snap, 2, "fault_qpc_deadbeef");
+
+    fill_pattern_snap(&snap, 3, WIN64_NtQueryPerformanceCounter, (uint64_t)(uintptr_t)prot_read_page, 0);
+    sud_probe_syscall(&snap, g_pe_stub);
+    CHECK(snap.rax_out == STATUS_ACCESS_VIOLATION, "QPC(PROT_READ) got 0x%lx", (unsigned long)snap.rax_out);
+
+    /* QPC valid counter + bad freq_out */
+    fill_pattern_snap(&snap, 4, WIN64_NtQueryPerformanceCounter,
+                      (uint64_t)(uintptr_t)&qpc, (uint64_t)(uintptr_t)prot_none_page);
+    sud_probe_syscall(&snap, g_pe_stub);
+    CHECK(snap.rax_out == STATUS_ACCESS_VIOLATION, "QPC(valid, PROT_NONE) got 0x%lx", (unsigned long)snap.rax_out);
+
+    /* 9b. NtQuerySystemTime with PROT_NONE and 0xdeadbeef */
+    fill_pattern_snap(&snap, 5, WIN64_NtQuerySystemTime, (uint64_t)(uintptr_t)prot_none_page, 0);
+    sud_probe_syscall(&snap, g_pe_stub);
+    CHECK(snap.rax_out == STATUS_ACCESS_VIOLATION, "SysTime(PROT_NONE) got 0x%lx", (unsigned long)snap.rax_out);
+    verify_preserved_state(&snap, 5, "fault_systime_protnone");
+
+    fill_pattern_snap(&snap, 6, WIN64_NtQuerySystemTime, (uint64_t)(uintptr_t)bad_unmapped, 0);
+    sud_probe_syscall(&snap, g_pe_stub);
+    CHECK(snap.rax_out == STATUS_ACCESS_VIOLATION, "SysTime(0xdeadbeef) got 0x%lx", (unsigned long)snap.rax_out);
+
+    /* 9c. NtDelayExecution with PROT_NONE delay pointer */
+    fill_pattern_snap(&snap, 7, WIN64_NtDelayExecution, 0, (uint64_t)(uintptr_t)prot_none_page);
+    sud_probe_syscall(&snap, g_pe_stub);
+    CHECK(snap.rax_out == STATUS_ACCESS_VIOLATION, "Delay(PROT_NONE) got 0x%lx", (unsigned long)snap.rax_out);
+
+    /* 9d. NtQueryInformationProcess with PROT_NONE output buffer and bad ReturnLength */
+    uint64_t st1 = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
+                                   (uint64_t)-1, 7U, prot_none_page, 8U, NULL);
+    CHECK(st1 == STATUS_ACCESS_VIOLATION, "NtQIP(PROT_NONE buf) got 0x%lx", (unsigned long)st1);
+
+    uint64_t debug_port = 0x1234ULL;
+    uint64_t st2 = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
+                                   (uint64_t)-1, 7U, &debug_port, 8U, (uint32_t *)prot_none_page);
+    CHECK(st2 == STATUS_ACCESS_VIOLATION, "NtQIP(PROT_NONE ret_len) got 0x%lx", (unsigned long)st2);
+
+    CHECK(tls_selector == SYSCALL_DISPATCH_FILTER_BLOCK, "lost BLOCK after fault-safe tests");
+    tls_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    CHECK(tls_fallback_hits == 0, "fault-safe tests saw %lu unexpected fallbacks",
+          (unsigned long)tls_fallback_hits);
+
+    disable_thread_sud();
+    munmap(prot_none_page, page_sz);
+    munmap(prot_read_page, page_sz);
+    printf("[PASS] test_fault_safe_bad_pointers (PROT_NONE/0xdeadbeef/PROT_READ -> 0xC0000005, 0 SIGSEGV crash)\n");
+}
+
+/* Test 10: PR_SYS_DISPATCH_INCLUSIVE_ON (2) via both prctl() and syscall(SYS_prctl, ...) */
+static void test_inclusive_sud_and_syscall_hook(void)
+{
+    int64_t qpc = 0, freq = 0;
+    struct reg_snapshot snap;
+
+    /* 10a. Via prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_INCLUSIVE_ON, ...) */
+    tls_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    int rc = prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_INCLUSIVE_ON,
+                   (unsigned long)(uintptr_t)g_pe_stub, 4096UL, &tls_selector);
+    if (rc != 0 && errno == EINVAL) {
+        printf("[SKIP] test_inclusive_sud_and_syscall_hook (kernel lacks PR_SYS_DISPATCH_INCLUSIVE_ON)\n");
+        return;
+    }
+    CHECK(rc == 0, "prctl(PR_SYS_DISPATCH_INCLUSIVE_ON) failed: %s", strerror(errno));
+
+    tls_fallback_hits = 0;
+    tls_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+    for (uint64_t i = 0; i < 100; i++) {
+        fill_pattern_snap(&snap, i, WIN64_NtQueryPerformanceCounter,
+                          (uint64_t)(uintptr_t)&qpc, (uint64_t)(uintptr_t)&freq);
+        sud_probe_syscall(&snap, g_pe_stub);
+        CHECK(snap.rax_out == STATUS_SUCCESS && qpc > 0 && freq == 10000000LL,
+              "INCLUSIVE_ON prctl QPC failed iter=%lu", (unsigned long)i);
+        CHECK(tls_selector == SYSCALL_DISPATCH_FILTER_BLOCK, "lost BLOCK in INCLUSIVE_ON prctl");
+        verify_preserved_state(&snap, i, "inclusive_prctl");
+    }
+    tls_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    if (g_expect_fastret) {
+        CHECK(tls_fallback_hits == 0,
+              "PR_SYS_DISPATCH_INCLUSIVE_ON via prctl fell back %lu times",
+              (unsigned long)tls_fallback_hits);
+    }
+    disable_thread_sud();
+
+    /* 10b. Via direct syscall(SYS_prctl, PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_INCLUSIVE_ON, ...) */
+    long lrc = syscall(SYS_prctl, PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_INCLUSIVE_ON,
+                       (unsigned long)(uintptr_t)g_pe_stub, 4096UL, &tls_selector);
+    CHECK(lrc == 0, "syscall(SYS_prctl, PR_SYS_DISPATCH_INCLUSIVE_ON) failed: %s", strerror(errno));
+
+    tls_fallback_hits = 0;
+    tls_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+    for (uint64_t i = 0; i < 100; i++) {
+        fill_pattern_snap(&snap, i + 100, WIN64_NtQueryPerformanceCounter,
+                          (uint64_t)(uintptr_t)&qpc, (uint64_t)(uintptr_t)&freq);
+        sud_probe_syscall(&snap, g_pe_stub);
+        CHECK(snap.rax_out == STATUS_SUCCESS && qpc > 0 && freq == 10000000LL,
+              "INCLUSIVE_ON syscall() QPC failed iter=%lu", (unsigned long)i);
+        CHECK(tls_selector == SYSCALL_DISPATCH_FILTER_BLOCK, "lost BLOCK in INCLUSIVE_ON syscall()");
+        verify_preserved_state(&snap, i + 100, "inclusive_syscall");
+    }
+    tls_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    if (g_expect_fastret) {
+        CHECK(tls_fallback_hits == 0,
+              "PR_SYS_DISPATCH_INCLUSIVE_ON via syscall() fell back %lu times",
+              (unsigned long)tls_fallback_hits);
+    }
+
+    CHECK(syscall(SYS_prctl, PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0) == 0,
+          "syscall(SYS_prctl, OFF) failed");
+    printf("[PASS] test_inclusive_sud_and_syscall_hook (PR_SYS_DISPATCH_INCLUSIVE_ON via prctl & syscall())\n");
+}
+
+/* Test 11: NtQuerySystemTime (0x005a) + NtQueryInformationProcess (0x0019: classes 7, 0x1e, 0x1f) */
+static void test_nt_query_system_time_and_info_process(void)
+{
+    enable_thread_sud();
+    tls_fallback_hits = 0;
+
+    /* 11a. NtQuerySystemTime FILETIME check */
+    struct timespec ts_before, ts_after;
+    clock_gettime(CLOCK_REALTIME, &ts_before);
+    uint64_t ft_min = ((uint64_t)ts_before.tv_sec + 11644473600ULL) * 10000000ULL;
+
+    uint64_t ft = 0;
+    struct reg_snapshot snap;
+    tls_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+    fill_pattern_snap(&snap, 1, WIN64_NtQuerySystemTime, (uint64_t)(uintptr_t)&ft, 0);
+    sud_probe_syscall(&snap, g_pe_stub);
+    CHECK(snap.rax_out == STATUS_SUCCESS, "NtQuerySystemTime failed (0x%lx)", (unsigned long)snap.rax_out);
+    verify_preserved_state(&snap, 1, "nt_query_system_time");
+
+    /* NULL pointer -> STATUS_ACCESS_VIOLATION */
+    fill_pattern_snap(&snap, 2, WIN64_NtQuerySystemTime, 0, 0);
+    sud_probe_syscall(&snap, g_pe_stub);
+    CHECK(snap.rax_out == STATUS_ACCESS_VIOLATION, "NtQuerySystemTime(NULL) got 0x%lx",
+          (unsigned long)snap.rax_out);
+
+    tls_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    clock_gettime(CLOCK_REALTIME, &ts_after);
+    uint64_t ft_max = ((uint64_t)ts_after.tv_sec + 11644473600ULL + 2ULL) * 10000000ULL;
+    CHECK(ft >= ft_min && ft <= ft_max,
+          "NtQuerySystemTime out of FILETIME range (got %lu, expected [%lu, %lu])",
+          (unsigned long)ft, (unsigned long)ft_min, (unsigned long)ft_max);
+
+    /* 11b. NtQueryInformationProcess hot anti-debug classes */
+    tls_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+
+    uint64_t dbg_port = 0xDEADBEEFCAFEBABEULL;
+    uint32_t ret_len = 0xFFFFFFFFU;
+    uint64_t st = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
+                                  (uint64_t)-1, 7U, &dbg_port, 8U, &ret_len);
+    CHECK(st == STATUS_SUCCESS && dbg_port == 0ULL && ret_len == 8U,
+          "ProcessDebugPort failed (st=0x%lx port=0x%lx len=%u)",
+          (unsigned long)st, (unsigned long)dbg_port, ret_len);
+
+    uint64_t dbg_obj = 0xCAFEBABE12345678ULL;
+    ret_len = 0xFFFFFFFFU;
+    st = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
+                         (uint64_t)-1, 0x1eU, &dbg_obj, 8U, &ret_len);
+    CHECK(st == STATUS_PORT_NOT_SET && dbg_obj == 0ULL && ret_len == 8U,
+          "ProcessDebugObjectHandle failed (st=0x%lx obj=0x%lx len=%u)",
+          (unsigned long)st, (unsigned long)dbg_obj, ret_len);
+
+    uint32_t dbg_flags = 0U;
+    ret_len = 0xFFFFFFFFU;
+    st = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
+                         (uint64_t)-1, 0x1fU, &dbg_flags, 4U, &ret_len);
+    CHECK(st == STATUS_SUCCESS && dbg_flags == 1U && ret_len == 4U,
+          "ProcessDebugFlags failed (st=0x%lx flags=%u len=%u)",
+          (unsigned long)st, dbg_flags, ret_len);
+
+    /* Length mismatch -> STATUS_INFO_LENGTH_MISMATCH */
+    st = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
+                         (uint64_t)-1, 7U, &dbg_port, 4U, NULL);
+    CHECK(st == STATUS_INFO_LENGTH_MISMATCH, "ProcessDebugPort bad len got 0x%lx", (unsigned long)st);
+
+    if (g_expect_fastret) {
+        CHECK(tls_fallback_hits == 0,
+              "hot NtQuerySystemTime/NtQIP classes saw %lu unexpected fallbacks",
+              (unsigned long)tls_fallback_hits);
+    }
+
+    /* Non-current handle & unhandled class MUST fall back cleanly to Wine */
+    uint64_t fb_before = tls_fallback_hits;
+    st = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
+                         0x1234ULL, 7U, &dbg_port, 8U, NULL);
+    CHECK(st == STATUS_NOT_IMPLEMENTED && tls_fallback_hits == fb_before + 1,
+          "non-current handle NtQIP did not fall back");
+
+    st = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
+                         (uint64_t)-1, 0U, &dbg_port, 8U, NULL);
+    CHECK(st == STATUS_NOT_IMPLEMENTED && tls_fallback_hits == fb_before + 2,
+          "unhandled class NtQIP did not fall back");
+
+    CHECK(tls_selector == SYSCALL_DISPATCH_FILTER_BLOCK, "lost BLOCK after NtQIP fallback");
+    tls_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+
+    disable_thread_sud();
+    printf("[PASS] test_nt_query_system_time_and_info_process (0x005a FILETIME + 0x0019 classes 7/0x1e/0x1f + fallback)\n");
+}
+
+static void wr_u16(uint8_t *p, uint16_t v) { memcpy(p, &v, sizeof(v)); }
+static void wr_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, sizeof(v)); }
+
+/* Test 12: Synthetic minimal 64-bit PE ntdll.dll export scanner overrides shifted SSNs */
+static void test_pe_ssn_auto_discovery(void)
+{
+    if (!g_expect_fastret) {
+        printf("[SKIP] test_pe_ssn_auto_discovery (requires LD_PRELOAD libsud_fastret.so)\n");
+        return;
+    }
+
+    typedef int (*load_pe_fn)(const void *, size_t);
+    typedef void (*reset_pe_fn)(void);
+    load_pe_fn load_pe_ssn = (load_pe_fn)(uintptr_t)dlsym(RTLD_DEFAULT, "sud_fastret_load_pe_ssn");
+    reset_pe_fn reset_ssn  = (reset_pe_fn)(uintptr_t)dlsym(RTLD_DEFAULT, "sud_fastret_reset_default_ssn");
+    CHECK(load_pe_ssn != NULL && reset_ssn != NULL, "missing sud_fastret PE SSN helpers");
+
+    /*
+     * Build a minimal valid 64-bit PE32+ image in memory (4096 bytes):
+     *   0x000: DOS header ("MZ", e_lfanew = 0x80)
+     *   0x080: NT Headers (PE\0\0, Machine=0x8664, Magic=0x020B, SizeOfImage=0x1000, ExportRVA=0x200)
+     *   0x200: IMAGE_EXPORT_DIRECTORY (5 named exports)
+     *   0x240: AddressOfFunctions[5]
+     *   0x260: AddressOfNames[5]
+     *   0x280: AddressOfNameOrdinals[5]
+     *   0x300: Export name strings
+     *   0x400: 5 x Win64 syscall stubs (`mov r10, rcx; mov eax, <shifted_ssn>; syscall; ret`)
+     */
+    uint8_t pe[4096];
+    memset(pe, 0, sizeof(pe));
+
+    pe[0] = 'M';
+    pe[1] = 'Z';
+    wr_u32(pe + 0x3c, 0x80U);
+
+    uint8_t *nt = pe + 0x80;
+    wr_u32(nt + 0, 0x00004550U);       /* "PE\0\0" */
+    wr_u16(nt + 4, 0x8664U);           /* IMAGE_FILE_MACHINE_AMD64 */
+    wr_u16(nt + 24, 0x020bU);          /* PE32+ Optional Header Magic */
+    wr_u32(nt + 24 + 56, 0x1000U);     /* SizeOfImage */
+    wr_u32(nt + 24 + 108, 16U);        /* NumberOfRvaAndSizes */
+    wr_u32(nt + 24 + 112, 0x200U);     /* Export Directory RVA */
+    wr_u32(nt + 24 + 116, 0x200U);     /* Export Directory Size */
+
+    static const char *const names[5] = {
+        "NtQueryPerformanceCounter",
+        "NtDelayExecution",
+        "NtYieldExecution",
+        "NtQuerySystemTime",
+        "NtQueryInformationProcess",
+    };
+    static const uint32_t shifted_ssns[5] = {
+        0x0131U, 0x0134U, 0x0146U, 0x015aU, 0x0119U
+    };
+
+    uint8_t *exp = pe + 0x200;
+    wr_u32(exp + 20, 5U);              /* NumberOfFunctions */
+    wr_u32(exp + 24, 5U);              /* NumberOfNames */
+    wr_u32(exp + 28, 0x240U);          /* AddressOfFunctions */
+    wr_u32(exp + 32, 0x260U);          /* AddressOfNames */
+    wr_u32(exp + 36, 0x280U);          /* AddressOfNameOrdinals */
+
+    uint32_t name_cursor = 0x300U;
+    uint32_t stub_cursor = 0x400U;
+    for (int i = 0; i < 5; i++) {
+        size_t nlen = strlen(names[i]) + 1;
+        memcpy(pe + name_cursor, names[i], nlen);
+        wr_u32(pe + 0x260 + i * 4, name_cursor);
+        wr_u16(pe + 0x280 + i * 2, (uint16_t)i);
+        wr_u32(pe + 0x240 + i * 4, stub_cursor);
+
+        /* 4C 8B D1 B8 <imm32> 0F 05 C3 */
+        uint8_t *st = pe + stub_cursor;
+        st[0] = 0x4c; st[1] = 0x8b; st[2] = 0xd1; st[3] = 0xb8;
+        wr_u32(st + 4, shifted_ssns[i]);
+        st[8] = 0x0f; st[9] = 0x05; st[10] = 0xc3;
+
+        name_cursor += (uint32_t)nlen;
+        stub_cursor += 16U;
+    }
+
+    CHECK(load_pe_ssn(pe, sizeof(pe)) == 0, "sud_fastret_load_pe_ssn failed on valid synthetic PE");
+
+    enable_thread_sud();
+    tls_fallback_hits = 0;
+    tls_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+
+    /* Fire shifted SSNs and verify all hit the fast path with 0 fallbacks */
+    int64_t qpc = 0, freq = 0;
+    struct reg_snapshot snap;
+    fill_pattern_snap(&snap, 1, 0x0131ULL, (uint64_t)(uintptr_t)&qpc, (uint64_t)(uintptr_t)&freq);
+    sud_probe_syscall(&snap, g_pe_stub);
+    CHECK(snap.rax_out == STATUS_SUCCESS && qpc > 0 && freq == 10000000LL,
+          "shifted NtQueryPerformanceCounter (0x0131) failed");
+
+    uint64_t ft = 0;
+    fill_pattern_snap(&snap, 2, 0x015aULL, (uint64_t)(uintptr_t)&ft, 0);
+    sud_probe_syscall(&snap, g_pe_stub);
+    CHECK(snap.rax_out == STATUS_SUCCESS && ft > 130000000000000000ULL,
+          "shifted NtQuerySystemTime (0x015a) failed");
+
+    uint32_t dbg_flags = 0U, ret_len = 0U;
+    uint64_t qip_st = sud_probe_ntqip(g_pe_stub, 0x0119ULL, (uint64_t)-1, 0x1fU,
+                                      &dbg_flags, 4U, &ret_len);
+    CHECK(qip_st == STATUS_SUCCESS && dbg_flags == 1U && ret_len == 4U,
+          "shifted NtQueryInformationProcess (0x0119) failed");
+
+    fill_pattern_snap(&snap, 3, 0x0146ULL, 0, 0);
+    sud_probe_syscall(&snap, g_pe_stub);
+    CHECK(snap.rax_out == STATUS_SUCCESS, "shifted NtYieldExecution (0x0146) failed");
+
+    tls_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    CHECK(tls_fallback_hits == 0,
+          "shifted PE SSNs fell back %lu times instead of fast-returning",
+          (unsigned long)tls_fallback_hits);
+
+    disable_thread_sud();
+    reset_ssn();
+    printf("[PASS] test_pe_ssn_auto_discovery (in-memory PE64 ntdll.dll shifted SSNs 0x0131/0x015a/0x0119/0x0146)\n");
+}
+
 /* Fastpath-only mode for strace zero-rt_sigreturn runtime verification */
 static void run_fastpath_only(void)
 {
@@ -881,6 +1364,11 @@ int main(int argc, char **argv)
         test_multithreaded_tls_selectors();
         test_avx_ymm_and_mxcsr();
         test_non_sud_sigsys_fallback();
+        test_sysretq_register_hygiene();
+        test_fault_safe_bad_pointers();
+        test_inclusive_sud_and_syscall_hook();
+        test_nt_query_system_time_and_info_process();
+        test_pe_ssn_auto_discovery();
         printf("ALL CORRECTNESS TESTS PASSED (%s mode)\n",
                g_expect_fastret ? "LD_PRELOAD fast-return" : "baseline/fallback");
     }

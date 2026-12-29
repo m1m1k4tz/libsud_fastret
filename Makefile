@@ -5,7 +5,7 @@ TEST_CFLAGS := -O2 -Wall -Wextra -Werror
 
 all: libsud_fastret.so bench_sud test_correctness
 
-libsud_fastret.so: src/sud_fastret.c src/trampoline_x86_64.S
+libsud_fastret.so: src/sud_fastret.c src/pe_ssn.c src/trampoline_x86_64.S
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 bench_sud: tests/bench_sud.c

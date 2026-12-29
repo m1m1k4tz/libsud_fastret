@@ -1,5 +1,7 @@
 /* src/sud_fastret.c */
 #define _GNU_SOURCE
+#include "pe_ssn.h"
+
 #include <dlfcn.h>
 #include <errno.h>
 #include <sched.h>
@@ -24,6 +26,13 @@
 #define SYSCALL_DISPATCH_FILTER_BLOCK 1
 #endif
 
+#ifndef PR_SYS_DISPATCH_EXCLUSIVE_ON
+#define PR_SYS_DISPATCH_EXCLUSIVE_ON 1
+#endif
+#ifndef PR_SYS_DISPATCH_INCLUSIVE_ON
+#define PR_SYS_DISPATCH_INCLUSIVE_ON 2
+#endif
+
 #ifndef SYS_USER_DISPATCH
 #define SYS_USER_DISPATCH 2
 #endif
@@ -32,6 +41,17 @@
 #define ARCH_SHSTK_STATUS 0x5005
 #define ARCH_SHSTK_SHSTK  (1ULL << 0)
 #endif
+
+/* Windows NTSTATUS codes */
+#define NTSTATUS_SUCCESS              0x00000000ULL
+#define NTSTATUS_INFO_LENGTH_MISMATCH 0xC0000004ULL
+#define NTSTATUS_ACCESS_VIOLATION     0xC0000005ULL
+#define NTSTATUS_PORT_NOT_SET         0xC0000353ULL
+
+/* NtQueryInformationProcess hot anti-debug classes */
+#define WIN64_ProcessDebugPort         7U
+#define WIN64_ProcessDebugObjectHandle 0x1eU
+#define WIN64_ProcessDebugFlags        0x1fU
 
 /* Verify Linux x86-64 mcontext_t layout assumed by src/trampoline_x86_64.S */
 _Static_assert(sizeof(greg_t) == 8, "greg_t must be 8 bytes");
@@ -48,9 +68,34 @@ extern void sud_fast_return_trampoline(const mcontext_t *mc,
                                        volatile char *selector)
     __attribute__((noreturn));
 
+/* Fault-safe user memory accessors and fault PC labels in src/trampoline_x86_64.S */
+extern int sud_safe_read_u64(const void *ptr, uint64_t *out);
+extern int sud_safe_write_u64(void *ptr, uint64_t val);
+extern int sud_safe_write_u32(void *ptr, uint32_t val);
+extern const char sud_safe_r64_insn[];
+extern const char sud_safe_w64_insn[];
+extern const char sud_safe_w32_insn[];
+extern const char sud_safe_access_fault[];
+
 /* Real libc function pointers */
 static int (*real_prctl)(int, unsigned long, unsigned long, unsigned long, unsigned long);
+static long (*real_syscall)(long, ...);
 static int (*real_sigaction)(int, const struct sigaction *, struct sigaction *);
+
+/* Lightweight atomic spinlock protecting sigaction_impl global state */
+static volatile int g_sigaction_lock = 0;
+
+static inline void sigaction_lock(void)
+{
+    while (__atomic_test_and_set(&g_sigaction_lock, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("pause" ::: "memory");
+    }
+}
+
+static inline void sigaction_unlock(void)
+{
+    __atomic_clear(&g_sigaction_lock, __ATOMIC_RELEASE);
+}
 
 /* Saved upstream Wine SIGSYS action */
 static struct sigaction wine_sigsys_act;
@@ -58,7 +103,11 @@ static sigset_t wine_fallback_mask;
 static volatile bool wine_has_fallback_mask = false;
 static volatile bool wine_handler_registered = false;
 
-/* Per-thread SUD state captured from Wine's prctl() call (initial-exec avoids __tls_get_addr PLT) */
+/* Saved upstream Wine SIGSEGV action (chained for non-hook faults) */
+static struct sigaction wine_sigsegv_act;
+static volatile bool wine_sigsegv_registered = false;
+
+/* Per-thread SUD state captured from Wine's prctl()/syscall(SYS_prctl) call */
 static __thread volatile char *tls_sud_selector
     __attribute__((tls_model("initial-exec"))) = NULL;
 
@@ -71,13 +120,35 @@ static bool g_enable_stats = false;
 static bool g_enable_fastret = true;
 static uint16_t g_user_cs64 = 0x33; /* Captured dynamically in constructor */
 
-/*
- * Common Windows 10/11 (22H2/23H2) x64 Direct Syscall Numbers
- * Override or extend via runtime profiling output from SUD_FASTRET_STATS=1
- */
-#define WIN64_NtQueryPerformanceCounter 0x0031
-#define WIN64_NtDelayExecution          0x0034
-#define WIN64_NtYieldExecution          0x0046
+static inline bool is_valid_user_addr(const void *p, size_t len)
+{
+    uintptr_t a = (uintptr_t)p;
+    return (a >= 0x1000ULL) && (a + len > a) && (a + len <= 0x0000800000000000ULL);
+}
+
+static inline bool safe_read_u64(const void *ptr, uint64_t *out)
+{
+    if (__builtin_expect(!is_valid_user_addr(ptr, sizeof(uint64_t)), 0)) {
+        return false;
+    }
+    return sud_safe_read_u64(ptr, out) != 0;
+}
+
+static inline bool safe_write_u64(void *ptr, uint64_t val)
+{
+    if (__builtin_expect(!is_valid_user_addr(ptr, sizeof(uint64_t)), 0)) {
+        return false;
+    }
+    return sud_safe_write_u64(ptr, val) != 0;
+}
+
+static inline bool safe_write_u32(void *ptr, uint32_t val)
+{
+    if (__builtin_expect(!is_valid_user_addr(ptr, sizeof(uint32_t)), 0)) {
+        return false;
+    }
+    return sud_safe_write_u32(ptr, val) != 0;
+}
 
 /*
  * Direct User-Space Fast-Path Evaluator
@@ -91,39 +162,44 @@ static inline bool try_emulate_hot_nt_syscall(uint64_t nr,
                                               uint64_t win_rsp,
                                               uint64_t *out_status)
 {
-    (void)arg3_r8;
-    (void)arg4_r9;
-    (void)win_rsp;
-
-    switch (nr) {
-    case WIN64_NtQueryPerformanceCounter: {
+    if (nr == g_ssn_table.nt_query_performance_counter) {
         /* NTSTATUS NtQueryPerformanceCounter(PLARGE_INTEGER Counter, PLARGE_INTEGER Freq) */
-        int64_t *counter_out = (int64_t *)arg1_r10;
-        int64_t *freq_out    = (int64_t *)arg2_rdx;
+        void *counter_out = (void *)arg1_r10;
+        void *freq_out    = (void *)arg2_rdx;
         if (!counter_out) {
-            *out_status = 0xC0000005ULL; /* STATUS_ACCESS_VIOLATION */
+            *out_status = NTSTATUS_ACCESS_VIOLATION;
             return true;
         }
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         /* Wine/Windows QPC standard 10 MHz (100ns ticks) */
-        *counter_out = (int64_t)ts.tv_sec * 10000000LL + (int64_t)(ts.tv_nsec / 100);
-        if (freq_out) {
-            *freq_out = 10000000LL;
+        uint64_t qpc = (uint64_t)ts.tv_sec * 10000000ULL + (uint64_t)(ts.tv_nsec / 100);
+        if (!safe_write_u64(counter_out, qpc)) {
+            *out_status = NTSTATUS_ACCESS_VIOLATION;
+            return true;
         }
-        *out_status = 0; /* STATUS_SUCCESS */
+        if (freq_out && !safe_write_u64(freq_out, 10000000ULL)) {
+            *out_status = NTSTATUS_ACCESS_VIOLATION;
+            return true;
+        }
+        *out_status = NTSTATUS_SUCCESS;
         return true;
     }
 
-    case WIN64_NtDelayExecution: {
+    if (nr == g_ssn_table.nt_delay_execution) {
         /* NTSTATUS NtDelayExecution(BOOLEAN Alertable, PLARGE_INTEGER DelayInterval) */
         uint8_t alertable = (uint8_t)(arg1_r10 & 0xFF);
-        int64_t *delay_ptr = (int64_t *)arg2_rdx;
-        /* Fall back to Wine if alertable APC delivery is requested or pointer is invalid */
+        const void *delay_ptr = (const void *)arg2_rdx;
+        /* Fall back to Wine if alertable APC delivery is requested or pointer is NULL */
         if (alertable || !delay_ptr) {
             return false;
         }
-        int64_t ticks_100ns = *delay_ptr;
+        uint64_t raw_ticks = 0;
+        if (!safe_read_u64(delay_ptr, &raw_ticks)) {
+            *out_status = NTSTATUS_ACCESS_VIOLATION;
+            return true;
+        }
+        int64_t ticks_100ns = (int64_t)raw_ticks;
         /*
          * Only fast-path bounded relative delays (negative 100ns intervals in NT API).
          * Positive values are absolute FILETIME; huge negative values (including INT64_MIN
@@ -143,18 +219,148 @@ static inline bool try_emulate_hot_nt_syscall(uint64_t nr,
                 req = rem;
             }
         }
-        *out_status = 0; /* STATUS_SUCCESS */
+        *out_status = NTSTATUS_SUCCESS;
         return true;
     }
 
-    case WIN64_NtYieldExecution: {
+    if (nr == g_ssn_table.nt_yield_execution) {
         sched_yield();
-        *out_status = 0; /* STATUS_SUCCESS */
+        *out_status = NTSTATUS_SUCCESS;
         return true;
     }
 
-    default:
-        return false;
+    if (nr == g_ssn_table.nt_query_system_time) {
+        /* NTSTATUS NtQuerySystemTime(PLARGE_INTEGER SystemTime) */
+        void *time_out = (void *)arg1_r10;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        /* Windows FILETIME: 100ns ticks since 1601-01-01 (11644473600s before 1970-01-01) */
+        uint64_t filetime = ((uint64_t)ts.tv_sec + 11644473600ULL) * 10000000ULL +
+                            (uint64_t)(ts.tv_nsec / 100);
+        if (!safe_write_u64(time_out, filetime)) {
+            *out_status = NTSTATUS_ACCESS_VIOLATION;
+            return true;
+        }
+        *out_status = NTSTATUS_SUCCESS;
+        return true;
+    }
+
+    if (nr == g_ssn_table.nt_query_information_process) {
+        /*
+         * NTSTATUS NtQueryInformationProcess(
+         *   HANDLE ProcessHandle (R10),
+         *   PROCESSINFOCLASS ProcessInformationClass (RDX),
+         *   PVOID ProcessInformation (R8),
+         *   ULONG ProcessInformationLength (R9),
+         *   PULONG ReturnLength ([win_rsp + 0x28]))
+         */
+        if (arg1_r10 != (uint64_t)-1) {
+            return false; /* Only fast-path NtCurrentProcess() */
+        }
+
+        uint32_t info_class = (uint32_t)arg2_rdx;
+        void *info_buf      = (void *)arg3_r8;
+        uint32_t info_len   = (uint32_t)arg4_r9;
+
+        if (info_class != WIN64_ProcessDebugPort &&
+            info_class != WIN64_ProcessDebugObjectHandle &&
+            info_class != WIN64_ProcessDebugFlags) {
+            return false;
+        }
+
+        uint64_t ret_len_addr = 0;
+        if (!safe_read_u64((const void *)(uintptr_t)(win_rsp + 0x28ULL), &ret_len_addr)) {
+            *out_status = NTSTATUS_ACCESS_VIOLATION;
+            return true;
+        }
+
+        if (info_class == WIN64_ProcessDebugPort) {
+            if (info_len != 8U) {
+                *out_status = NTSTATUS_INFO_LENGTH_MISMATCH;
+                return true;
+            }
+            if (!safe_write_u64(info_buf, 0ULL)) {
+                *out_status = NTSTATUS_ACCESS_VIOLATION;
+                return true;
+            }
+            if (ret_len_addr && !safe_write_u32((void *)(uintptr_t)ret_len_addr, 8U)) {
+                *out_status = NTSTATUS_ACCESS_VIOLATION;
+                return true;
+            }
+            *out_status = NTSTATUS_SUCCESS;
+            return true;
+        }
+
+        if (info_class == WIN64_ProcessDebugObjectHandle) {
+            if (info_len != 8U) {
+                *out_status = NTSTATUS_INFO_LENGTH_MISMATCH;
+                return true;
+            }
+            if (!safe_write_u64(info_buf, 0ULL)) {
+                *out_status = NTSTATUS_ACCESS_VIOLATION;
+                return true;
+            }
+            if (ret_len_addr && !safe_write_u32((void *)(uintptr_t)ret_len_addr, 8U)) {
+                *out_status = NTSTATUS_ACCESS_VIOLATION;
+                return true;
+            }
+            *out_status = NTSTATUS_PORT_NOT_SET;
+            return true;
+        }
+
+        /* WIN64_ProcessDebugFlags (0x1f): 1 = NoDebugInherit (not being debugged) */
+        if (info_len != 4U) {
+            *out_status = NTSTATUS_INFO_LENGTH_MISMATCH;
+            return true;
+        }
+        if (!safe_write_u32(info_buf, 1U)) {
+            *out_status = NTSTATUS_ACCESS_VIOLATION;
+            return true;
+        }
+        if (ret_len_addr && !safe_write_u32((void *)(uintptr_t)ret_len_addr, 4U)) {
+            *out_status = NTSTATUS_ACCESS_VIOLATION;
+            return true;
+        }
+        *out_status = NTSTATUS_SUCCESS;
+        return true;
+    }
+
+    return false;
+}
+
+static void fast_sigsegv_handler(int sig, siginfo_t *info, void *ucontext_void)
+{
+    if (ucontext_void) {
+        ucontext_t *uc = (ucontext_t *)ucontext_void;
+        uintptr_t fault_rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+        if (fault_rip == (uintptr_t)sud_safe_r64_insn ||
+            fault_rip == (uintptr_t)sud_safe_w64_insn ||
+            fault_rip == (uintptr_t)sud_safe_w32_insn) {
+            uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)sud_safe_access_fault;
+            return;
+        }
+    }
+
+    if (__atomic_load_n(&wine_sigsegv_registered, __ATOMIC_ACQUIRE)) {
+        if (wine_sigsegv_act.sa_flags & SA_SIGINFO) {
+            if (wine_sigsegv_act.sa_sigaction) {
+                wine_sigsegv_act.sa_sigaction(sig, info, ucontext_void);
+                return;
+            }
+        } else if (wine_sigsegv_act.sa_handler &&
+                   wine_sigsegv_act.sa_handler != SIG_DFL &&
+                   wine_sigsegv_act.sa_handler != SIG_IGN) {
+            wine_sigsegv_act.sa_handler(sig);
+            return;
+        }
+    }
+
+    /* No caller SIGSEGV handler: restore default disposition and re-fault */
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    if (real_sigaction) {
+        real_sigaction(SIGSEGV, &dfl, NULL);
     }
 }
 
@@ -170,6 +376,11 @@ static void fast_sigsys_handler(int sig, siginfo_t *info, void *ucontext_void)
 
     /* Ensure Unix-side syscalls inside our handler are NOT recursively trapped */
     *selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+
+    /* One-time lazy PE ntdll.dll SSN auto-discovery on first SUD trap */
+    if (__builtin_expect(__atomic_load_n(&g_ssn_init_state, __ATOMIC_ACQUIRE) != 2, 0)) {
+        sud_ssn_init_once();
+    }
 
     greg_t *gregs = uc->uc_mcontext.gregs;
     uint64_t rip  = (uint64_t)gregs[REG_RIP];
@@ -255,6 +466,14 @@ static void resolve_real_prctl(void)
     }
 }
 
+static void resolve_real_syscall(void)
+{
+    if (!__atomic_load_n(&real_syscall, __ATOMIC_ACQUIRE)) {
+        long (*fn)(long, ...) = dlsym(RTLD_NEXT, "syscall");
+        __atomic_store_n(&real_syscall, fn, __ATOMIC_RELEASE);
+    }
+}
+
 static void resolve_real_sigaction(void)
 {
     if (!__atomic_load_n(&real_sigaction, __ATOMIC_ACQUIRE)) {
@@ -264,6 +483,15 @@ static void resolve_real_sigaction(void)
             fn = dlsym(RTLD_NEXT, "__sigaction");
         }
         __atomic_store_n(&real_sigaction, fn, __ATOMIC_RELEASE);
+    }
+}
+
+static inline void update_tls_sud_selector(unsigned long mode, unsigned long selector_arg)
+{
+    if (mode == PR_SYS_DISPATCH_EXCLUSIVE_ON || mode == PR_SYS_DISPATCH_INCLUSIVE_ON) {
+        tls_sud_selector = (volatile char *)(uintptr_t)selector_arg;
+    } else if (mode == PR_SYS_DISPATCH_OFF) {
+        tls_sud_selector = NULL;
     }
 }
 
@@ -283,7 +511,7 @@ static bool extract_fallback_mask(const sigset_t *src, sigset_t *dst)
     return has_any;
 }
 
-/* Hook prctl() to capture Wine's per-thread SUD selector address */
+/* Hook prctl() to capture Wine's per-thread SUD selector (EXCLUSIVE & INCLUSIVE) */
 int prctl(int option, ...)
 {
     va_list ap;
@@ -298,32 +526,127 @@ int prctl(int option, ...)
 
     int ret = real_prctl(option, arg2, arg3, arg4, arg5);
     if (ret == 0 && option == PR_SET_SYSCALL_USER_DISPATCH) {
-        if (arg2 == PR_SYS_DISPATCH_ON) {
-            tls_sud_selector = (volatile char *)(uintptr_t)arg5;
-        } else if (arg2 == PR_SYS_DISPATCH_OFF) {
-            tls_sud_selector = NULL;
-        }
+        update_tls_sud_selector(arg2, arg5);
     }
     return ret;
+}
+
+/* Hook syscall() to capture direct syscall(SYS_prctl, PR_SET_SYSCALL_USER_DISPATCH, ...) */
+long syscall(long number, ...)
+{
+    va_list ap;
+    va_start(ap, number);
+    unsigned long a1 = va_arg(ap, unsigned long);
+    unsigned long a2 = va_arg(ap, unsigned long);
+    unsigned long a3 = va_arg(ap, unsigned long);
+    unsigned long a4 = va_arg(ap, unsigned long);
+    unsigned long a5 = va_arg(ap, unsigned long);
+    unsigned long a6 = va_arg(ap, unsigned long);
+    va_end(ap);
+
+    resolve_real_syscall();
+
+    long ret = real_syscall(number, a1, a2, a3, a4, a5, a6);
+    if (ret == 0 && number == SYS_prctl && a1 == PR_SET_SYSCALL_USER_DISPATCH) {
+        update_tls_sud_selector(a2, a5);
+    }
+    return ret;
+}
+
+static int sigaction_sigsegv_locked(const struct sigaction *act, struct sigaction *oldact)
+{
+    bool prev_registered = __atomic_load_n(&wine_sigsegv_registered, __ATOMIC_ACQUIRE);
+
+    if (act == NULL) {
+        if (oldact) {
+            if (prev_registered) {
+                *oldact = wine_sigsegv_act;
+            } else {
+                memset(oldact, 0, sizeof(*oldact));
+                oldact->sa_handler = SIG_DFL;
+            }
+        }
+        return 0;
+    }
+
+    struct sigaction prev_act = wine_sigsegv_act;
+
+    /* Resetting SIGSEGV to SIG_DFL/SIG_IGN: keep our __ex_table handler active, clear chain */
+    if (!(act->sa_flags & SA_SIGINFO) &&
+        (act->sa_handler == SIG_DFL || act->sa_handler == SIG_IGN)) {
+        struct sigaction custom_act;
+        memset(&custom_act, 0, sizeof(custom_act));
+        custom_act.sa_sigaction = fast_sigsegv_handler;
+        custom_act.sa_flags = SA_SIGINFO | SA_NODEFER;
+        int ret = real_sigaction(SIGSEGV, &custom_act, NULL);
+        if (ret == 0) {
+            if (oldact) {
+                if (prev_registered) {
+                    *oldact = prev_act;
+                } else {
+                    memset(oldact, 0, sizeof(*oldact));
+                    oldact->sa_handler = SIG_DFL;
+                }
+            }
+            __atomic_store_n(&wine_sigsegv_registered, false, __ATOMIC_RELEASE);
+        }
+        return ret;
+    }
+
+    wine_sigsegv_act = *act;
+    __atomic_store_n(&wine_sigsegv_registered, true, __ATOMIC_RELEASE);
+
+    struct sigaction custom_act = *act;
+    custom_act.sa_sigaction = fast_sigsegv_handler;
+    custom_act.sa_flags |= SA_SIGINFO;
+
+    int ret = real_sigaction(SIGSEGV, &custom_act, NULL);
+    if (ret != 0) {
+        wine_sigsegv_act = prev_act;
+        __atomic_store_n(&wine_sigsegv_registered, prev_registered, __ATOMIC_RELEASE);
+        return ret;
+    }
+
+    if (oldact) {
+        if (prev_registered) {
+            *oldact = prev_act;
+        } else {
+            memset(oldact, 0, sizeof(*oldact));
+            oldact->sa_handler = SIG_DFL;
+        }
+    }
+    return 0;
 }
 
 static int sigaction_impl(int signum, const struct sigaction *act, struct sigaction *oldact)
 {
     resolve_real_sigaction();
 
+    if (signum == SIGSEGV) {
+        sigaction_lock();
+        int ret = sigaction_sigsegv_locked(act, oldact);
+        sigaction_unlock();
+        return ret;
+    }
+
     if (signum != SIGSYS) {
         return real_sigaction(signum, act, oldact);
     }
+
+    sigaction_lock();
 
     bool prev_registered = __atomic_load_n(&wine_handler_registered, __ATOMIC_ACQUIRE);
 
     /* Query-only call: transparently report Wine's saved disposition */
     if (act == NULL) {
+        int ret = 0;
         if (oldact && prev_registered) {
             *oldact = wine_sigsys_act;
-            return 0;
+        } else {
+            ret = real_sigaction(SIGSYS, NULL, oldact);
         }
-        return real_sigaction(SIGSYS, NULL, oldact);
+        sigaction_unlock();
+        return ret;
     }
 
     /* Resetting SIGSYS to SIG_DFL or SIG_IGN: pass through and clear interposition */
@@ -338,6 +661,7 @@ static int sigaction_impl(int signum, const struct sigaction *act, struct sigact
             __atomic_store_n(&wine_has_fallback_mask, false, __ATOMIC_RELEASE);
             __atomic_store_n(&wine_handler_registered, false, __ATOMIC_RELEASE);
         }
+        sigaction_unlock();
         return ret;
     }
 
@@ -369,12 +693,14 @@ static int sigaction_impl(int signum, const struct sigaction *act, struct sigact
         wine_fallback_mask = prev_mask;
         __atomic_store_n(&wine_has_fallback_mask, prev_has_mask, __ATOMIC_RELEASE);
         __atomic_store_n(&wine_handler_registered, prev_registered, __ATOMIC_RELEASE);
+        sigaction_unlock();
         return ret;
     }
 
     if (oldact && prev_registered) {
         *oldact = prev_act;
     }
+    sigaction_unlock();
     return 0;
 }
 
@@ -398,6 +724,7 @@ __attribute__((constructor))
 static void sud_fastret_init(void)
 {
     resolve_real_prctl();
+    resolve_real_syscall();
     resolve_real_sigaction();
 
     uint16_t cs = 0;
@@ -419,9 +746,28 @@ static void sud_fastret_init(void)
      * the kernel's signal shadow-stack token unpopped and causes #CP on `ret`.
      */
     uint64_t shstk_features = 0;
-    if (syscall(SYS_arch_prctl, ARCH_SHSTK_STATUS, &shstk_features) == 0 &&
+    if (real_syscall &&
+        real_syscall(SYS_arch_prctl, ARCH_SHSTK_STATUS, &shstk_features) == 0 &&
         (shstk_features & ARCH_SHSTK_SHSTK)) {
         g_enable_fastret = false;
+    }
+
+    /* Install __ex_table SIGSEGV catcher for fault-safe user pointer access */
+    if (real_sigaction) {
+        struct sigaction prev, sa;
+        memset(&prev, 0, sizeof(prev));
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = fast_sigsegv_handler;
+        sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+        sigaction_lock();
+        if (real_sigaction(SIGSEGV, &sa, &prev) == 0) {
+            if ((prev.sa_flags & SA_SIGINFO) ||
+                (prev.sa_handler != SIG_DFL && prev.sa_handler != SIG_IGN)) {
+                wine_sigsegv_act = prev;
+                __atomic_store_n(&wine_sigsegv_registered, true, __ATOMIC_RELEASE);
+            }
+        }
+        sigaction_unlock();
     }
 }
 
@@ -438,6 +784,8 @@ static void sud_fastret_fini(void)
     }
 
     fprintf(stderr, "\n[libsud_fastret] === SUD Direct Syscall Profile (PID %d) ===\n", getpid());
+    fprintf(stderr, "[libsud_fastret] SSN Source                    : %s\n",
+            g_ssn_table.discovered_from_pe ? "ntdll.dll PE exports" : "Win10/11 defaults");
     fprintf(stderr, "[libsud_fastret] Fast-Return Hits (0 sigreturn): %lu\n", (unsigned long)fp);
     fprintf(stderr, "[libsud_fastret] Wine Fallback Hits            : %lu\n", (unsigned long)fb);
     fprintf(stderr, "[libsud_fastret] Top Trapped Windows Syscall IDs:\n");
