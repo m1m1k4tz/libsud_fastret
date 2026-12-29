@@ -68,10 +68,23 @@ bpf: | build
 		$(BPFTOOL) gen skeleton $(EAC_EBPF_OBJ) > $(EAC_EBPF_SKEL); \
 	fi
 
-tools: build build/sud-attest-check
+tools: build build/sud-attest-check build/sud-attest-verify build/libogi_client.a build/mock_vendor_ac build/test_attest_security
+
+build/libogi_client.a: src/ogi_client.c include/ogi_client.h include/sud_attest_ipc.h | build
+	$(CC) $(TOOL_CFLAGS) -c src/ogi_client.c -o build/ogi_client.o
+	ar rcs $@ build/ogi_client.o
 
 build/sud-attest-check: tools/sud-attest-check.c include/sud_posture.h include/sud_attest_ipc.h src/sud_trampoline_abi.h | build
 	$(CC) $(TOOL_CFLAGS) tools/sud-attest-check.c -o $@
+
+build/sud-attest-verify: tools/sud-attest-verify.c include/sud_attest_ipc.h | build
+	$(CC) $(TOOL_CFLAGS) tools/sud-attest-verify.c -o $@ -lcrypto
+
+build/mock_vendor_ac: examples/mock_vendor_ac.c build/libogi_client.a include/ogi_client.h third_party/eac-ebpf/Kernel/ProcessProtectionEvents.h | build
+	$(CC) $(TOOL_CFLAGS) examples/mock_vendor_ac.c build/libogi_client.a -o $@
+
+build/test_attest_security: tests/test_attest_security.c build/libogi_client.a include/ogi_client.h include/sud_posture.h third_party/eac-ebpf/Kernel/ProcessProtectionEvents.h | build
+	$(CC) $(TOOL_CFLAGS) tests/test_attest_security.c build/libogi_client.a -o $@
 
 daemon: build build/sud-attestd
 

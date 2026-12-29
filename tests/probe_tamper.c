@@ -1,33 +1,91 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/bpf.h>
 #include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ptrace.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 /*
- * External tamper probe for live QEMU eac-ebpf verification:
- * Attempts PTRACE_ATTACH and open("/proc/<pid>/mem", O_RDONLY) against a
- * protected target PID and asserts both are denied with EPERM by Epic's
- * ProcessProtection.bpf.c lsm/ptrace_access_check hook.
+ * External tamper probe for live QEMU EpicGames/eac-ebpf verification.
+ * Exercises all 4 eac-ebpf denial types:
+ *   1. GAME    : PTRACE_ATTACH + open("/proc/<pid>/mem") against protected game PID
+ *   2. SERVICE : (--service-pid <pid>) PTRACE_ATTACH against sud-attestd ServiceTgid
+ *   3. FILE    : (--locked-file <path>) open(O_WRONLY) against DenyTags-locked file (-ETXTBSY)
+ *   4. BPF_MAP : (--probe-bpf-maps) bpf(BPF_MAP_GET_FD_BY_ID) against ProtectedMapIds (-EPERM)
  */
+static int probe_bpf_maps(void)
+{
+    uint32_t id = 0;
+    int blocked = 0;
+    for (;;) {
+        union bpf_attr attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.start_id = id;
+        if (syscall(SYS_bpf, BPF_MAP_GET_NEXT_ID, &attr, sizeof(attr)) != 0) {
+            break;
+        }
+        id = attr.next_id;
+
+        union bpf_attr fd_attr;
+        memset(&fd_attr, 0, sizeof(fd_attr));
+        fd_attr.map_id = id;
+        errno = 0;
+        long mfd = syscall(SYS_bpf, BPF_MAP_GET_FD_BY_ID, &fd_attr, sizeof(fd_attr));
+        if (mfd >= 0) {
+            close((int)mfd);
+        } else if (errno == EPERM) {
+            blocked++;
+        }
+    }
+    if (blocked == 0) {
+        fprintf(stderr, "[FAIL] Expected at least 1 protected BPF map to deny BPF_MAP_GET_FD_BY_ID with EPERM\n");
+        return 1;
+    }
+    printf("[PASS] External BPF_MAP_GET_FD_BY_ID blocked with EPERM on %d protected eac-ebpf maps\n",
+           blocked);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <target_pid>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <target_pid> [--service-pid <pid>] [--locked-file <path>] [--probe-bpf-maps]\n",
+                argv[0]);
         return 2;
     }
 
     pid_t target = (pid_t)atoi(argv[1]);
+    pid_t service_pid = 0;
+    const char *locked_file = NULL;
+    bool check_maps = false;
+
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--service-pid") == 0 && i + 1 < argc) {
+            service_pid = (pid_t)atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--locked-file") == 0 && i + 1 < argc) {
+            locked_file = argv[++i];
+        } else if (strcmp(argv[i], "--probe-bpf-maps") == 0) {
+            check_maps = true;
+        } else {
+            fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+
     if (target <= 1) {
         fprintf(stderr, "[FAIL] Invalid target PID: %s\n", argv[1]);
         return 2;
     }
 
+    /* 1. GAME denial: PTRACE_ATTACH + /proc/<pid>/mem */
     errno = 0;
     long pt = ptrace(PTRACE_ATTACH, target, NULL, NULL);
     int pt_err = errno;
@@ -62,6 +120,53 @@ int main(int argc, char **argv)
     }
     printf("[PASS] External open(%s) blocked with errno=%d (%s) by eac-ebpf\n",
            mem_path, mem_err, strerror(mem_err));
+
+    /* 2. SERVICE denial: PTRACE_ATTACH against sud-attestd ServiceTgid */
+    if (service_pid > 1) {
+        errno = 0;
+        long spt = ptrace(PTRACE_ATTACH, service_pid, NULL, NULL);
+        int spt_err = errno;
+        if (spt == 0) {
+            ptrace(PTRACE_DETACH, service_pid, NULL, NULL);
+            fprintf(stderr, "[FAIL] PTRACE_ATTACH to ServiceTgid=%d unexpectedly SUCCEEDED!\n",
+                    (int)service_pid);
+            return 1;
+        }
+        if (spt_err != EPERM) {
+            fprintf(stderr, "[FAIL] PTRACE_ATTACH to ServiceTgid=%d failed with errno=%d, expected EPERM\n",
+                    (int)service_pid, spt_err);
+            return 1;
+        }
+        printf("[PASS] External PTRACE_ATTACH to ServiceTgid=%d blocked with EPERM by eac-ebpf\n",
+               (int)service_pid);
+    }
+
+    /* 3. FILE denial: open(O_WRONLY) against DenyTags-locked file -> ETXTBSY */
+    if (locked_file) {
+        errno = 0;
+        int wfd = open(locked_file, O_WRONLY | O_CLOEXEC);
+        int werr = errno;
+        if (wfd >= 0) {
+            close(wfd);
+            fprintf(stderr, "[FAIL] External open(%s, O_WRONLY) unexpectedly SUCCEEDED!\n",
+                    locked_file);
+            return 1;
+        }
+        if (werr != ETXTBSY) {
+            fprintf(stderr, "[FAIL] External open(%s, O_WRONLY) failed with errno=%d (%s), expected ETXTBSY\n",
+                    locked_file, werr, strerror(werr));
+            return 1;
+        }
+        printf("[PASS] External write open(%s) blocked with ETXTBSY by eac-ebpf DenyTags\n",
+               locked_file);
+    }
+
+    /* 4. BPF_MAP denial: BPF_MAP_GET_FD_BY_ID against ProtectedMapIds -> EPERM */
+    if (check_maps) {
+        if (probe_bpf_maps() != 0) {
+            return 1;
+        }
+    }
 
     return 0;
 }

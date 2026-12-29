@@ -1,0 +1,74 @@
+/*
+ * include/ogi_client.h
+ * SPDX-License-Identifier: MIT
+ *
+ * Vendor-neutral MIT-licensed C client SDK for open-gaming-integrity (sud-attestd).
+ * Allows third-party Linux anti-cheat runtimes to register protected game PIDs,
+ * lock verified executable/asset files into EpicGames/eac-ebpf DenyTags (-ETXTBSY),
+ * request hardware-signed TPM2_Quote bundles, and stream live Denial/MappedFile/Exec
+ * events without linking libbpf or embedding GPL-2.0 kernel BPF bytecode.
+ */
+#ifndef OGI_CLIENT_H
+#define OGI_CLIENT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "sud_attest_ipc.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Register target_pid (0 = caller's own PID) with sud-attestd. Returns 0 on transport ok. */
+int ogi_register(const char *sock_path, uint32_t target_pid, uint32_t flags,
+                 const uint8_t nonce[32], struct sud_attest_resp *resp_out);
+
+/* Unregister target_pid (0 = caller's own PID). */
+int ogi_unregister(const char *sock_path, uint32_t target_pid,
+                   struct sud_attest_resp *resp_out);
+
+/* Query daemon status, posture mask, eBPF state, and denial count. */
+int ogi_status(const char *sock_path, uint32_t target_pid,
+               struct sud_attest_resp *resp_out);
+
+/*
+ * Lock an open regular-file descriptor (O_RDONLY / O_PATH) into eac-ebpf DenyTags
+ * for target_pid via SCM_RIGHTS so external write/truncate opens fail with -ETXTBSY.
+ */
+int ogi_lock_file_fd(const char *sock_path, uint32_t target_pid, int file_fd,
+                     struct sud_attest_resp *resp_out);
+
+/*
+ * Request a remote-verifiable TPM 2.0 Quote bundle (sud_tpm_quote_bundle + trailing blobs).
+ * Caller must free(*bundle_out) on success.
+ */
+int ogi_request_quote(const char *sock_path, const uint8_t nonce[32], bool include_event_log,
+                      uint8_t **bundle_out, size_t *bundle_len_out,
+                      struct sud_attest_resp *resp_out);
+
+/*
+ * Open a persistent vendor event stream (sub_flags: SUD_ATTEST_FLAG_SUB_*).
+ * Returns connected socket FD >= 0 on success (close via ogi_close()), or -1 on error.
+ */
+int ogi_subscribe(const char *sock_path, uint32_t sub_flags,
+                  struct sud_attest_resp *resp_out);
+
+/*
+ * Poll and read the next framed event from a subscriber FD.
+ * Returns:
+ *   1  if an event was received (hdr_out + payload_buf populated)
+ *   0  on timeout
+ *  -1  on EOF / error / oversized payload
+ */
+int ogi_recv_event(int sub_fd, int timeout_ms, struct sud_event_hdr *hdr_out,
+                   void *payload_buf, size_t payload_cap);
+
+void ogi_close(int fd);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OGI_CLIENT_H */

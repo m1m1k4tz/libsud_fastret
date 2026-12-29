@@ -61,21 +61,20 @@ Game launchers or Linux anti-cheat runtimes can invoke `sud-attest-check --json`
 7. IOMMU active with `iommu.passthrough=0` (`SUD_POSTURE_IOMMU_STRICT`)
 8. Stage 2 SUD trampoline availability (`SUD_POSTURE_SUD_STAGE2`)
 
-### B. Out-of-Process Attestation IPC (`include/sud_attest_ipc.h`)
-- Fixed-size ABI (`sizeof(struct sud_attest_req) == 48`, `sizeof(struct sud_attest_resp) == 64`, verified via `_Static_assert`).
-- Client-side handshake in `libsud_fastret.so` (`SUD_FASTRET_ATTEST=1`):
-  - Generates a 32-byte nonce via direct `SYS_getrandom` (zero SIMD, zero extra shared-library dependencies).
-  - Authenticates the daemon via `SO_PEERCRED`: requires `uid == 0` on the default system socket `/run/sud-attestd/attest.sock` (or `uid == 0 || uid == geteuid()` when overridden via `SUD_ATTEST_SOCK` for non-root CI/development).
-- Daemon-side enforcement in `sud-attestd`:
-  - Authenticates the caller via `SO_PEERCRED`, registers the peer TGID in `eac-ebpf`’s `ProtectedTgids` map, protects all BPF maps via `ProtectedMapIds`, monitors process exit via `pidfd`, and detaches/unloads all eBPF links immediately when the last protected process exits.
+### B. Out-of-Process Broker IPC & MIT Client SDK (`include/ogi_client.h`, `build/libogi_client.a`)
+- Fixed-size ABI (`sizeof(struct sud_attest_req) == 48`, `sizeof(struct sud_attest_resp) == 64`, `sizeof(struct sud_tpm_quote_bundle) == 336`, `sizeof(struct sud_event_hdr) == 16`, verified via `_Static_assert`).
+- **MIT-Licensed Vendor Client SDK (`libogi_client.a`):** Zero-dependency C library (`ogi_register`, `ogi_unregister`, `ogi_status`, `ogi_lock_file_fd`, `ogi_request_quote`, `ogi_subscribe`, `ogi_recv_event`) with a complete ~150-line reference example in [`examples/mock_vendor_ac.c`](../examples/mock_vendor_ac.c) linking zero `libbpf`/`libtss2` libraries.
+- **Hardware-Signed Remote `TPM2_Quote` (`SUD_ATTEST_OP_QUOTE`) & Zero-`libtss2` Verifier (`tools/sud-attest-verify.c`):**
+  - `sud-attestd` creates a TPM-resident restricted ECDSA-P256 Attestation Key (AK), signs SHA-256 PCRs `0..7` + the server-provided 32-byte nonce via `Esys_Quote`, and returns a self-contained `.ogiq` bundle (`ak_pub | TPMS_ATTEST | sig_r | sig_s | event_log`).
+  - `tools/sud-attest-verify` links only OpenSSL `libcrypto` (`EVP_DigestVerify`) to validate `TPMS_ATTEST`, server nonce, PCR digest, and ECDSA-P256 signature—demonstrating backend verification with zero TPM libraries on the game server.
+- **Daemon Hardening (`daemon/attestd.c`):**
+  - Authenticates callers via `SO_PEERCRED` + race-free `SO_PEERPIDFD`, assigns `SYS_getrandom` CSPRNG cookies, enforces per-UID slot quotas (`--max-per-uid`) and same-UID multi-PID session ownership, locks regular-file FDs passed via `SCM_RIGHTS` into `eac-ebpf` `DenyTags` (`-ETXTBSY`), streams real-time `DenialRecord`/`MappedFileRecord`/`ExecRecord` events to up to 8 concurrent vendor subscribers, and detaches/unloads all eBPF links via `pidfd` on target exit.
 
 ---
 
-## 5. Checklist for Production Anti-Cheat Adoption
+## 5. Remaining Steps for Production Anti-Cheat Deployment
 
-`open-gaming-integrity` is a working reference stack. Before shipping to live competitive multiplayer, a vendor or distro integration should complete four production-hardening steps:
-
-1. **Hardware-Signed Remote `TPM2_Quote`:** Replace local `Esys_PCR_Read` digesting in `daemon/attestd.c` with `Esys_Quote` signed by a TPM Attestation Key (AK) over PCRs `0/2/4/7` + server-issued nonce, returning `TPMS_ATTEST`, `TPMT_SIGNATURE`, AK/EK certificates, and the TCG binary event log to the vendor’s remote verifier.
-2. **Streaming Event Subscription & `DenyTags` Enforcement:** Extend `sud-attestd` IPC to stream `DenialRecord`, `MappedFileRecord`, and `ExecRecord` (plus drop counters) to the vendor’s unprivileged Linux runtime and allow FD-based `DenyTags` inode locking (`-ETXTBSY` write protection on verified game/Proton binaries).
-3. **Socket Access Control & Multi-PID Process Trees:** Replace development `SocketMode=0666` with group/Polkit authorization + per-UID slot quotas, adopt `SO_PEERPIDFD` + CSPRNG cookies, and support multi-PID session registration across `wineserver`, `wine-preloader`, and game child processes.
-4. **Vendor/Distro-Signed Packaging (No Local `LD_PRELOAD`/`patchelf`):** Ship runtime libraries inside signed Steam Runtime / Proton / distro packages verified with `fs-verity` or IMA and audited via `eac-ebpf`’s `MappedFileEvents`.
+1. **EK Manufacturer Certificate Chain Verification:** Pair `sud-attestd`'s restricted ECDSA-P256 AK with TPM `MakeCredential`/`ActivateCredential` against vendor-trusted TPM manufacturer EK CA certificates on the remote backend.
+2. **Production Socket Access Policy:** Launch `sud-attestd` with `--socket-mode 0660` (dedicated systemd group or Polkit authorization) instead of the local development default `0666`.
+3. **Vendor/Distro-Signed Native Packaging (No Local `LD_PRELOAD`/`patchelf`):** Ship runtime libraries inside signed Steam Runtime / Proton / distro packages verified with `fs-verity` or IMA and audited via `eac-ebpf`'s `MappedFileEvents`.
+4. **Server-Side Authority:** Combine kernel-level `eac-ebpf` protection + hardware `TPM2_Quote` attestation with server-side gameplay validation and behavioral/statistical anomaly detection.

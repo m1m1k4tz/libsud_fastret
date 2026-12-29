@@ -82,6 +82,45 @@ static int run_eac_ebpf_live_test(void)
 
     int fails = 0;
 
+    /* Live TPM 2.0 Quote + OpenSSL ECDSA-P256 verification (via /dev/tpmrm0 if present) */
+    {
+        int has_tpm = (access("/dev/tpmrm0", R_OK | W_OK) == 0);
+        char *vargv_tpm[] = {
+            "/sud-attest-verify", "--socket", "/run/sud-attestd/attest.sock",
+            "--require-tpm", "--self-test-tamper", NULL
+        };
+        char *vargv_sw[] = {
+            "/sud-attest-verify", "--socket", "/run/sud-attestd/attest.sock",
+            "--self-test-tamper", NULL
+        };
+        char *venvp[] = { "PATH=/bin:/usr/bin", NULL };
+        fails += run_cmd(has_tpm
+                             ? "LIVE /dev/tpmrm0 TPM2_Quote ECDSA-P256 + OpenSSL verifier + tamper test"
+                             : "Software fallback quote bundle verification (no /dev/tpmrm0)",
+                         has_tpm ? vargv_tpm : vargv_sw, venvp);
+    }
+
+    /* Live C Attestation Broker Security Audit (incl. DenyTags -ETXTBSY & live event streaming) */
+    {
+        char *asec_argv[] = {
+            "/test_attest_security", "--socket", "/run/sud-attestd/attest.sock", NULL
+        };
+        char *asec_env[] = { "PATH=/bin:/usr/bin", NULL };
+        fails += run_cmd("LIVE Attestation Broker Security Audit (DenyTags -ETXTBSY + event stream)",
+                         asec_argv, asec_env);
+    }
+
+    /* Third-party vendor integration demo (libogi_client.a + DenyTags + TPM2_Quote + stream) */
+    {
+        char *mv_argv[] = {
+            "/mock_vendor_ac", "--socket", "/run/sud-attestd/attest.sock",
+            "--lock-file", "/libsud_fastret.so", NULL
+        };
+        char *mv_env[] = { "PATH=/bin:/usr/bin", NULL };
+        fails += run_cmd("LIVE mock_vendor_ac (libogi_client SDK + eac-ebpf + TPM2_Quote)",
+                         mv_argv, mv_env);
+    }
+
     /* Run DT_NEEDED target (ZERO LD_PRELOAD!) in Stage 1 + eac-ebpf protected mode */
     {
         unlink("/tmp/sud_ready_1");
@@ -161,11 +200,17 @@ static int run_eac_ebpf_live_test(void)
             usleep(50000);
         }
 
-        char pidbuf[32];
+        char pidbuf[32], dpidbuf[32];
         snprintf(pidbuf, sizeof(pidbuf), "%d", (int)tpid);
-        char *pargv[] = { "/probe_tamper", pidbuf, NULL };
+        snprintf(dpidbuf, sizeof(dpidbuf), "%d", (int)dpid);
+        char *pargv[] = {
+            "/probe_tamper", pidbuf,
+            "--service-pid", dpidbuf,
+            "--probe-bpf-maps",
+            NULL
+        };
         char *penvp[] = { "PATH=/bin:/usr/bin", NULL };
-        fails += run_cmd("External tamper probe (ptrace + /proc/pid/mem) against eac-ebpf protected Stage 2 target",
+        fails += run_cmd("External tamper probe (GAME + SERVICE + BPF_MAP denials) against eac-ebpf protected Stage 2 target",
                          pargv, penvp);
 
         FILE *df = fopen("/tmp/sud_done_2", "w");
@@ -191,6 +236,8 @@ static int run_eac_ebpf_live_test(void)
 
 int main(void)
 {
+    mkdir("/dev", 0755);
+    mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
     mkdir("/proc", 0755);
     mkdir("/sys", 0755);
     mkdir("/tmp", 0777);

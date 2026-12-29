@@ -52,8 +52,8 @@ if [[ -f "$LINUX_SRC/scripts/checkpatch.pl" ]]; then
 fi
 
 if [[ "$SKIP_KERNEL_BUILD" != "1" ]]; then
-    echo "=== [Kernel-E2E 2/6] x86-64 patched kernel build (BTF + BPF_LSM + SUD) ==="
-    if [[ ! -f "$BZIMAGE" ]] || ! grep -q "CONFIG_BPF_LSM=y" "$KBUILD_X64/.config" 2>/dev/null || ! grep -q "CONFIG_SECCOMP_FILTER=y" "$KBUILD_X64/.config" 2>/dev/null; then
+    echo "=== [Kernel-E2E 2/6] x86-64 patched kernel build (BTF + BPF_LSM + TPM2 + SUD) ==="
+    if [[ ! -f "$BZIMAGE" ]] || ! grep -q "CONFIG_BPF_LSM=y" "$KBUILD_X64/.config" 2>/dev/null || ! grep -q "CONFIG_SECCOMP_FILTER=y" "$KBUILD_X64/.config" 2>/dev/null || ! grep -q "CONFIG_TCG_TIS=y" "$KBUILD_X64/.config" 2>/dev/null; then
         git -C "$LINUX_SRC" reset --hard HEAD
         git -C "$LINUX_SRC" clean -fd
         git -C "$LINUX_SRC" apply "$REPO_ROOT"/kernel/0001-*.patch \
@@ -131,6 +131,12 @@ CONFIG_TRACEPOINTS=y
 CONFIG_CGROUPS=y
 CONFIG_CGROUP_BPF=y
 CONFIG_INOTIFY_USER=y
+CONFIG_HW_RANDOM=y
+CONFIG_TCG_TPM=y
+CONFIG_HW_RANDOM_TPM=y
+CONFIG_TCG_TIS_CORE=y
+CONFIG_TCG_TIS=y
+CONFIG_TCG_CRB=y
 EOF
         "$LINUX_SRC/scripts/kconfig/merge_config.sh" -m -O "$KBUILD_X64" \
             "$KBUILD_X64/.config" "$KBUILD_X64/sud.frag"
@@ -176,11 +182,18 @@ if [[ "$SIMD_COUNT" -ne 0 ]]; then
 fi
 echo "[PASS] EpicGames/eac-ebpf compiled against BTF + sud-attestd built + 0 SIMD in libsud_fastret.so"
 
-echo "=== [Kernel-E2E 5/6] Building userspace initramfs (incl. DT_NEEDED test binary) ==="
+echo "=== [Kernel-E2E 5/6] Building userspace initramfs (incl. DT_NEEDED + TPM2 verifier) ==="
 WORK="$(mktemp -d /tmp/sud-initramfs.XXXXXX)"
-trap 'rm -rf "$WORK"' EXIT
+SWTPM_PID=""
+cleanup_work() {
+    if [[ -n "$SWTPM_PID" ]]; then
+        kill "$SWTPM_PID" 2>/dev/null || true
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup_work EXIT
 
-mkdir -p "$WORK"/{bin,lib,lib64,lib/x86_64-linux-gnu,proc,sys,dev,tmp,run,run/sud-attestd}
+mkdir -p "$WORK"/{bin,lib,lib64,lib/x86_64-linux-gnu,usr/lib/x86_64-linux-gnu,proc,sys,dev,tmp,run,run/sud-attestd}
 
 # Build static /init, tiny static /bin/true (for test_execve_reset), dynamic sud_test, and probe_tamper
 $HOST_CC -O2 -Wall -Wextra -Werror -static "$REPO_ROOT/tests/qemu_init.c" -o "$WORK/init"
@@ -197,8 +210,11 @@ cp "$REPO_ROOT/test_correctness"        "$WORK/test_correctness_dt"
 cp "$REPO_ROOT/test_kernel_security"    "$WORK/test_kernel_security"
 cp "$REPO_ROOT/test_userspace_security" "$WORK/test_userspace_security"
 cp "$REPO_ROOT/bench_sud"               "$WORK/bench_sud"
-cp "$REPO_ROOT/build/sud-attestd"       "$WORK/sud-attestd"
-cp "$REPO_ROOT/build/sud-attest-check"  "$WORK/sud-attest-check"
+cp "$REPO_ROOT/build/sud-attestd"          "$WORK/sud-attestd"
+cp "$REPO_ROOT/build/sud-attest-check"     "$WORK/sud-attest-check"
+cp "$REPO_ROOT/build/sud-attest-verify"    "$WORK/sud-attest-verify"
+cp "$REPO_ROOT/build/test_attest_security" "$WORK/test_attest_security"
+cp "$REPO_ROOT/build/mock_vendor_ac"       "$WORK/mock_vendor_ac"
 
 # Patch test_correctness_dt with DT_NEEDED=libsud_fastret.so (RPATH=/ so zero LD_PRELOAD needed!)
 "$REPO_ROOT/scripts/patch_proton_dt_needed.sh" --add "$WORK/test_correctness_dt" --rpath "/" >/dev/null
@@ -222,28 +238,62 @@ copy_deps "$WORK/bench_sud"
 copy_deps "$WORK/libsud_fastret.so"
 copy_deps "$WORK/sud-attestd"
 copy_deps "$WORK/sud-attest-check"
+copy_deps "$WORK/sud-attest-verify"
+copy_deps "$WORK/test_attest_security"
+copy_deps "$WORK/mock_vendor_ac"
 copy_deps "$WORK/probe_tamper"
+
+# libtss2-tctildr dlopen()s libtss2-tcti-device.so.0 at runtime for device:/dev/tpmrm0
+TCTI_DEV="$(ldconfig -p 2>/dev/null | awk '/libtss2-tcti-device\.so\.0 / {print $NF; exit}')"
+if [[ -n "$TCTI_DEV" && -f "$TCTI_DEV" ]]; then
+    mkdir -p "$WORK$(dirname "$TCTI_DEV")"
+    cp -L "$TCTI_DEV" "$WORK$TCTI_DEV"
+    copy_deps "$TCTI_DEV"
+fi
 
 INITRD="$WORK/initramfs.cpio.gz"
 (cd "$WORK" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -1 > "$INITRD")
 echo "[INFO] Built initramfs ($(du -h "$INITRD" | awk '{print $1}'))"
 
-echo "=== [Kernel-E2E 6/6] Booting patched bzImage in QEMU (live SUD + security + eac-ebpf verification) ==="
+echo "=== [Kernel-E2E 6/6] Booting patched bzImage in QEMU (live SUD + security + eac-ebpf + TPM2_Quote) ==="
 QEMU_LOG="$WORK/qemu.log"
 QEMU_ACCEL="-cpu max"
 if [[ -w /dev/kvm ]]; then
     QEMU_ACCEL="-enable-kvm -cpu host"
 fi
 
+QEMU_TPM_ARGS=()
+HAVE_SWTPM=0
+if command -v swtpm >/dev/null 2>&1 && [[ -n "$TCTI_DEV" ]]; then
+    mkdir -p "$WORK/tpmstate"
+    swtpm socket --tpm2 --tpmstate dir="$WORK/tpmstate" \
+        --ctrl type=unixio,path="$WORK/qemu-tpm.sock" --log level=0 &
+    SWTPM_PID=$!
+    for _ in $(seq 1 40); do
+        [[ -S "$WORK/qemu-tpm.sock" ]] && break
+        sleep 0.05
+    done
+    if [[ -S "$WORK/qemu-tpm.sock" ]]; then
+        QEMU_TPM_ARGS=(
+            -chardev "socket,id=chrtpm,path=$WORK/qemu-tpm.sock"
+            -tpmdev "emulator,id=tpm0,chardev=chrtpm"
+            -device "tpm-tis,tpmdev=tpm0"
+        )
+        HAVE_SWTPM=1
+        echo "[INFO] Attached live swtpm TPM 2.0 emulator via QEMU tpm-tis (/dev/tpmrm0)"
+    fi
+fi
+
 timeout 240 qemu-system-x86_64 \
     -kernel "$BZIMAGE" \
     -initrd "$INITRD" \
     $QEMU_ACCEL \
+    "${QEMU_TPM_ARGS[@]}" \
     -smp 2 \
     -m 512M \
     -nographic \
     -no-reboot \
-    -append "console=ttyS0 panic=1 quiet lsm=lockdown,bpf lockdown=integrity" \
+    -append "console=ttyS0 panic=1 quiet lsm=lockdown,bpf lockdown=integrity tpm_tis.force=1 tpm_tis.interrupts=0" \
     2>&1 | tee "$QEMU_LOG"
 
 # Strict runtime assertions on QEMU serial log
@@ -260,20 +310,48 @@ if [[ "$USEC_PASS_COUNT" -lt 2 ]]; then
     echo "[FAIL] Expected both Stage 1 and LIVE Stage 2 userspace security audits to pass (observed ${USEC_PASS_COUNT})!" >&2
     exit 1
 fi
+if [[ "$HAVE_SWTPM" -eq 1 ]]; then
+    grep -q "TPM2_Quote ECDSA-P256-SHA256 VERIFIED" "$QEMU_LOG" || {
+        echo "[FAIL] Live /dev/tpmrm0 TPM2_Quote ECDSA-P256 verification did not pass inside QEMU!" >&2
+        exit 1
+    }
+    grep -q "Tamper self-test: bad nonce, mutated PCR, and mutated ECDSA signature all rejected" "$QEMU_LOG" || {
+        echo "[FAIL] TPM2_Quote negative tamper self-test did not pass inside QEMU!" >&2
+        exit 1
+    }
+fi
+grep -qE "Attest Security Summary: pass=[0-9]+ skip=[0-9]+ fail=0" "$QEMU_LOG" || {
+    echo "[FAIL] Live C attestation broker security audit failed inside QEMU!" >&2
+    exit 1
+}
+grep -q "DenyTags blocked O_WRONLY with ETXTBSY and streamed DENIAL type=FILE live" "$QEMU_LOG" || {
+    echo "[FAIL] Live eac-ebpf DenyTags -ETXTBSY or vendor event stream delivery failed!" >&2
+    exit 1
+}
+grep -q "mock_vendor_ac completed full" "$QEMU_LOG" || {
+    echo "[FAIL] mock_vendor_ac SDK integration check did not pass inside QEMU!" >&2
+    exit 1
+}
 grep -q "eBPF ProcessProtection attached" "$QEMU_LOG" || {
     echo "[FAIL] sud-attestd did not attach EpicGames/eac-ebpf ProcessProtection!" >&2
     exit 1
 }
-grep -q "DENIAL type=GAME" "$QEMU_LOG" || {
-    echo "[FAIL] EpicGames/eac-ebpf did not emit DENIAL type=GAME via ProcessProtectionEvents.h!" >&2
-    exit 1
-}
+for dtype in GAME SERVICE FILE BPF_MAP; do
+    grep -q "DENIAL type=${dtype}" "$QEMU_LOG" || {
+        echo "[FAIL] EpicGames/eac-ebpf did not emit DENIAL type=${dtype} via ProcessProtectionEvents.h!" >&2
+        exit 1
+    }
+done
 grep -q "External PTRACE_ATTACH.*blocked with EPERM" "$QEMU_LOG" || {
     echo "[FAIL] External PTRACE_ATTACH was not blocked with EPERM!" >&2
     exit 1
 }
 grep -q "External open(/proc/.*blocked" "$QEMU_LOG" || {
     echo "[FAIL] External /proc/<pid>/mem access was not blocked!" >&2
+    exit 1
+}
+grep -q "External BPF_MAP_GET_FD_BY_ID blocked with EPERM" "$QEMU_LOG" || {
+    echo "[FAIL] External BPF_MAP_GET_FD_BY_ID was not blocked with EPERM!" >&2
     exit 1
 }
 grep -q "eBPF ProcessProtection detached and unloaded" "$QEMU_LOG" || {
@@ -302,4 +380,4 @@ grep -q "QEMU_KERNEL_E2E_ALL_PASSED" "$QEMU_LOG" || {
 }
 
 echo ""
-echo "=== ALL KERNEL PATCH + EAC-EBPF + DT_NEEDED E2E RUNTIME VERIFICATIONS PASSED ==="
+echo "=== ALL KERNEL PATCH + EAC-EBPF (4 DENIAL TYPES) + TPM2_QUOTE + SDK + DT_NEEDED E2E PASSED ==="
