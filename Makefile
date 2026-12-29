@@ -3,7 +3,7 @@ CFLAGS  := -O3 -march=native -mgeneral-regs-only -Wall -Wextra -Werror -fPIC -fn
 LDFLAGS := -shared -ldl
 TEST_CFLAGS := -O2 -Wall -Wextra -Werror
 
-all: libsud_fastret.so bench_sud test_correctness
+all: libsud_fastret.so bench_sud test_correctness test_kernel_security
 
 libsud_fastret.so: src/sud_fastret.c src/pe_ssn.c src/trampoline_x86_64.S
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
@@ -14,9 +14,15 @@ bench_sud: tests/bench_sud.c
 test_correctness: tests/test_correctness.c tests/probe_x86_64.S
 	$(CC) $(TEST_CFLAGS) $^ -o $@ -ldl -pthread
 
+test_kernel_security: tests/test_kernel_security.c
+	$(CC) $(TEST_CFLAGS) $< -o $@ -pthread
+
 test: libsud_fastret.so test_correctness
 	./test_correctness
 	LD_PRELOAD=./libsud_fastret.so ./test_correctness --expect-fastret
+
+test-security: test_kernel_security
+	./test_kernel_security
 
 verify: libsud_fastret.so test_correctness
 	bash tests/verify_e2e.sh
@@ -35,6 +41,6 @@ bench: libsud_fastret.so bench_sud
 	SUD_FASTRET_STATS=1 LD_PRELOAD=./libsud_fastret.so ./bench_sud --stage2 500000
 
 clean:
-	rm -f libsud_fastret.so bench_sud test_correctness
+	rm -f libsud_fastret.so bench_sud test_correctness test_kernel_security
 
-.PHONY: all test verify verify-kernel bench clean
+.PHONY: all test test-security verify verify-kernel bench clean

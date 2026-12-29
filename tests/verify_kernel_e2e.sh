@@ -74,6 +74,9 @@ CONFIG_POSIX_TIMERS=y
 CONFIG_HIGH_RES_TIMERS=y
 CONFIG_NO_HZ_IDLE=y
 CONFIG_SYSCALL_USER_DISPATCH=y
+CONFIG_NET=y
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
 CONFIG_CHECKPOINT_RESTORE=y
 CONFIG_X86_USER_SHADOW_STACK=y
 CONFIG_IA32_EMULATION=y
@@ -114,18 +117,20 @@ trap 'rm -rf "$WORK"' EXIT
 
 mkdir -p "$WORK"/{bin,lib,lib64,lib/x86_64-linux-gnu,proc,sys,dev,tmp}
 
-# Build static /init and dynamic sud_test (matching glibc runtime in initramfs)
+# Build static /init, tiny static /bin/true (for test_execve_reset), and dynamic sud_test
 gcc -O2 -Wall -Wextra -Werror -static "$REPO_ROOT/tests/qemu_init.c" -o "$WORK/init"
+printf 'int main(void){return 0;}\n' | gcc -O2 -x c - -static -o "$WORK/bin/true"
 gcc -O2 -Wall -Wextra -Wno-unused-parameter -Werror \
     -I"$LINUX_SRC/tools/testing/selftests" \
     "$LINUX_SRC/tools/testing/selftests/syscall_user_dispatch/sud_test.c" \
     -o "$WORK/sud_test"
 
-cp "$REPO_ROOT/libsud_fastret.so" "$WORK/libsud_fastret.so"
-cp "$REPO_ROOT/test_correctness"  "$WORK/test_correctness"
-cp "$REPO_ROOT/bench_sud"         "$WORK/bench_sud"
+cp "$REPO_ROOT/libsud_fastret.so"    "$WORK/libsud_fastret.so"
+cp "$REPO_ROOT/test_correctness"     "$WORK/test_correctness"
+cp "$REPO_ROOT/test_kernel_security" "$WORK/test_kernel_security"
+cp "$REPO_ROOT/bench_sud"            "$WORK/bench_sud"
 
-# Copy minimal shared libraries required by sud_test, test_correctness, bench_sud, libsud_fastret.so
+# Copy minimal shared libraries required by sud_test, test_correctness, test_kernel_security, bench_sud, libsud_fastret.so
 copy_deps() {
     local bin="$1"
     ldd "$bin" | awk '/=> \// {print $3} /^\t\// {print $1}' | while read -r lib; do
@@ -139,6 +144,7 @@ copy_deps() {
 }
 copy_deps "$WORK/sud_test"
 copy_deps "$WORK/test_correctness"
+copy_deps "$WORK/test_kernel_security"
 copy_deps "$WORK/bench_sud"
 copy_deps "$WORK/libsud_fastret.so"
 
@@ -165,8 +171,12 @@ timeout 180 qemu-system-x86_64 \
     2>&1 | tee "$QEMU_LOG"
 
 # Strict runtime assertions on QEMU serial log
-grep -q "Totals: pass:12 fail:0 xfail:0 xpass:0 skip:0 error:0" "$QEMU_LOG" || {
-    echo "[FAIL] kselftest sud_test did not achieve 12/12 pass with 0 skip!" >&2
+grep -q "Totals: pass:13 fail:0 xfail:0 xpass:0 skip:0 error:0" "$QEMU_LOG" || {
+    echo "[FAIL] kselftest sud_test did not achieve 13/13 pass with 0 skip!" >&2
+    exit 1
+}
+grep -qE "Summary: pass=[0-9]+ skip=[0-9]+ warn=0 fail=0" "$QEMU_LOG" || {
+    echo "[FAIL] Kernel security audit suite reported warnings or failures inside QEMU!" >&2
     exit 1
 }
 grep -q "ALL CORRECTNESS TESTS PASSED (LD_PRELOAD fast-return mode)" "$QEMU_LOG" || {

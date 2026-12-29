@@ -1,7 +1,8 @@
-From 8a0e920fc422757d1dde24d66b1dca8cf7c3bbf1 Mon Sep 17 00:00:00 2001
+From 95adb32408c637d46ace8099aa5867dbb73fa1c5 Mon Sep 17 00:00:00 2001
 From: Alexander Arnold <alexanderjarnold@icloud.com>
-Date: Tue, 29 Dec 2026 13:08:31 +0000
-Subject: [PATCH RFC v4 2/3] x86/entry: implement SUD SYSRETQ trampoline dispatch
+Date: Tue, 29 Dec 2026 16:51:15 +0000
+Subject: [PATCH RFC v5 2/3] x86/entry: implement SUD SYSRETQ trampoline
+ dispatch
 
 Implement arch_validate_sud_trampoline_rip() and
 arch_syscall_user_dispatch_trampoline() out-of-line in
@@ -25,7 +26,10 @@ PR_SYS_DISPATCH_TRAMPOLINE_ON:
    number in regs->ax as -ERESTARTSYS and rewind trampoline_rip by 2.
 4. Set regs->ip = regs->cx = trampoline_rip and regs->r11 = saved_rflags
    so do_syscall_64() exits directly via hardware SYSRETQ with zero
-   SIGSYS frame setup and zero FPU/AVX/AVX-512 state clearing.
+   SIGSYS frame setup and zero FPU/AVX/AVX-512 state clearing. Leave
+   sd->on_dispatch set so syscall_exit_work() consumes and clears it via
+   syscall_user_dispatch_clear_on_dispatch(), suppressing spurious
+   unpaired PTRACE_SYSCALL, audit, and tracepoint exit events.
 
 arch_validate_sud_trampoline_rip() inspects the target task's CET User
 Shadow Stack feature bit (ARCH_SHSTK_SHSTK) so both prctl() and
@@ -33,13 +37,13 @@ cross-task CRIU ptrace restore reject trampoline mode on SHSTK tasks.
 
 Signed-off-by: Alexander Arnold <alexanderjarnold@icloud.com>
 ---
- arch/x86/entry/Makefile |  4 ++
- arch/x86/entry/sud.c    | 98 +++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 102 insertions(+)
+ arch/x86/entry/Makefile |   4 ++
+ arch/x86/entry/sud.c    | 102 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 106 insertions(+)
  create mode 100644 arch/x86/entry/sud.c
 
 diff --git a/arch/x86/entry/Makefile b/arch/x86/entry/Makefile
-index 83b4762..239f551 100644
+index 83b4762d6e..239f551325 100644
 --- a/arch/x86/entry/Makefile
 +++ b/arch/x86/entry/Makefile
 @@ -24,3 +24,7 @@ CFLAGS_REMOVE_entry_fred.o	+= -pg $(CC_FLAGS_FTRACE)
@@ -52,10 +56,10 @@ index 83b4762..239f551 100644
 +endif
 diff --git a/arch/x86/entry/sud.c b/arch/x86/entry/sud.c
 new file mode 100644
-index 0000000..1c4ed1c
+index 0000000000..4fb2c19182
 --- /dev/null
 +++ b/arch/x86/entry/sud.c
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,102 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * x86-64 Syscall User Dispatch (SUD) zero-SIGSYS SYSRETQ trampoline support.
@@ -147,11 +151,15 @@ index 0000000..1c4ed1c
 +	 * Match regs->cx == regs->ip and regs->r11 == regs->flags so
 +	 * do_syscall_64() exits directly to sd->trampoline_rip via hardware
 +	 * SYSRETQ without signal frame construction or FPU/AVX clearing.
++	 *
++	 * Leave sd->on_dispatch set so syscall_exit_work() consumes and
++	 * clears it via syscall_user_dispatch_clear_on_dispatch(),
++	 * preventing unpaired PTRACE_SYSCALL, audit, or tracepoint exit
++	 * events for a syscall that skipped syscall_trace_enter().
 +	 */
 +	instruction_pointer_set(regs, sd->trampoline_rip);
 +	regs->cx = sd->trampoline_rip;
 +	regs->r11 = saved_rflags;
-+	sd->on_dispatch = false;
 +	return true;
 +}
 -- 

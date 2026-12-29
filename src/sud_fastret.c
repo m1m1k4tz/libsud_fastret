@@ -506,9 +506,14 @@ struct sud_dispatch_result sud_stage2_dispatch(uint64_t nr,
         __atomic_fetch_add(&g_syscall_hits[nr], 1, __ATOMIC_RELAXED);
     }
 
+    /*
+     * Note: unlike Stage 1 (which can run on an SA_ONSTACK altstack),
+     * __sud_kernel_trampoline has already pushed 64 bytes onto win_rsp
+     * before calling sud_stage2_dispatch(), so [win_rsp - 16] is already
+     * proven mapped and writable regardless of (win_rsp & 0xFFF).
+     */
     if (__builtin_expect(!g_enable_fastret ||
                          !tls_trampoline.selector_ptr ||
-                         ((win_rsp & 0xFFF) < 16) ||
                          (tls_trampoline.saved_rflags & 0x100ULL), 0)) {
         return res;
     }

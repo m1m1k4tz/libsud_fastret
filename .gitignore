@@ -2,6 +2,7 @@
 libsud_fastret.so
 bench_sud
 test_correctness
+test_kernel_security
 *.o
 
 # Local tooling / state

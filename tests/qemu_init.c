@@ -63,11 +63,16 @@ int main(void)
 
     int fails = 0;
 
-    /* 1. Upstream Linux kselftest sud_test (all 12 tests, 0 SKIP) */
+    /* 1. Upstream Linux kselftest sud_test (all 13 tests, 0 SKIP) */
     char *sud_argv[] = { "/sud_test", NULL };
     char *base_env[] = { "PATH=/bin:/usr/bin", NULL };
     fails += run_cmd("Linux kselftest sud_test (live PR_SYS_DISPATCH_TRAMPOLINE_ON)",
                      sud_argv, base_env);
+
+    /* 1b. Kernel security audit suite (28 tests, live PR_SYS_DISPATCH_TRAMPOLINE_ON) */
+    char *sec_argv[] = { "/test_kernel_security", "--require-trampoline", NULL };
+    fails += run_cmd("Kernel security audit suite (28 tests, live trampoline)",
+                     sec_argv, base_env);
 
     /* 2. libsud_fastret Stage 1 correctness suite on patched kernel */
     char *tc_argv[] = { "/test_correctness", "--expect-fastret", NULL };

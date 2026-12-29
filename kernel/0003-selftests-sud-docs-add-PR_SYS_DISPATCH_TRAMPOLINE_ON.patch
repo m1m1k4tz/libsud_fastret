@@ -1,8 +1,8 @@
-From 937d28984b0b8dbbb8a510f6c71820acaa9f1c5f Mon Sep 17 00:00:00 2001
+From e95b9ba3fe401adb0ff6fe93de8bf600f3668fe3 Mon Sep 17 00:00:00 2001
 From: Alexander Arnold <alexanderjarnold@icloud.com>
-Date: Tue, 29 Dec 2026 13:11:07 +0000
-Subject: [PATCH RFC v4 3/3] selftests/sud, docs: add PR_SYS_DISPATCH_TRAMPOLINE_ON
- tests and docs
+Date: Tue, 29 Dec 2026 16:51:16 +0000
+Subject: [PATCH RFC v5 3/3] selftests/sud, docs: add
+ PR_SYS_DISPATCH_TRAMPOLINE_ON tests and docs
 
 Add kselftest coverage in sud_test.c for PR_SYS_DISPATCH_TRAMPOLINE_ON:
 - trampoline_bad_param: validates NULL/unmapped control blocks, non-zero
@@ -20,6 +20,9 @@ Add kselftest coverage in sud_test.c for PR_SYS_DISPATCH_TRAMPOLINE_ON:
 - trampoline_async_signal_no_restart (x86-64): verifies pending
   SA_RESTART SIGALRM signals during RAX == -512 (-ERESTARTSYS) do not
   rewind trampoline_rip by 2 bytes.
+- trampoline_ptrace_syscall_no_spurious_exit (x86-64): verifies
+  PTRACE_SYSCALL with PTRACE_O_TRACESYSGOOD receives zero unpaired
+  syscall-exit stops for trampoline-dispatched syscalls.
 
 All new tests probe support first and cleanly SKIP on older kernels,
 architectures without trampoline support, or x86-64 tasks with CET User
@@ -32,12 +35,12 @@ Documentation/admin-guide/syscall-user-dispatch.rst.
 
 Signed-off-by: Alexander Arnold <alexanderjarnold@icloud.com>
 ---
- .../admin-guide/syscall-user-dispatch.rst     |  50 ++-
- .../syscall_user_dispatch/sud_test.c          | 417 ++++++++++++++++++
- 2 files changed, 466 insertions(+), 1 deletion(-)
+ .../admin-guide/syscall-user-dispatch.rst     |  50 +-
+ .../syscall_user_dispatch/sud_test.c          | 503 ++++++++++++++++++
+ 2 files changed, 552 insertions(+), 1 deletion(-)
 
 diff --git a/Documentation/admin-guide/syscall-user-dispatch.rst b/Documentation/admin-guide/syscall-user-dispatch.rst
-index c1768d9..968eb08 100644
+index c1768d9e80..968eb088c3 100644
 --- a/Documentation/admin-guide/syscall-user-dispatch.rst
 +++ b/Documentation/admin-guide/syscall-user-dispatch.rst
 @@ -82,6 +82,54 @@ Additionally, a tasks syscall user dispatch configuration can be peeked
@@ -102,10 +105,10 @@ index c1768d9..968eb08 100644
 -PR_SYS_DISPATCH_OFF.
 +PR_SYS_DISPATCH_OFF and clears any registered trampoline control block.
 diff --git a/tools/testing/selftests/syscall_user_dispatch/sud_test.c b/tools/testing/selftests/syscall_user_dispatch/sud_test.c
-index b855c60..158a052 100644
+index b855c60002..f6907e9f4a 100644
 --- a/tools/testing/selftests/syscall_user_dispatch/sud_test.c
 +++ b/tools/testing/selftests/syscall_user_dispatch/sud_test.c
-@@ -6,12 +6,18 @@
+@@ -6,12 +6,19 @@
   */
  
  #define _GNU_SOURCE
@@ -115,6 +118,7 @@ index b855c60..158a052 100644
  #include <sys/sysinfo.h>
  #include <sys/syscall.h>
 +#include <sys/time.h>
++#include <sys/user.h>
 +#include <sys/wait.h>
  #include <signal.h>
  #include <stdbool.h>
@@ -124,7 +128,7 @@ index b855c60..158a052 100644
  
  #include <asm/unistd.h>
  #include "kselftest_harness.h"
-@@ -28,6 +34,40 @@
+@@ -28,6 +35,40 @@
  # define PR_SYS_DISPATCH_INCLUSIVE_ON	2
  #endif
  
@@ -165,7 +169,7 @@ index b855c60..158a052 100644
  #ifndef SYS_USER_DISPATCH
  # define SYS_USER_DISPATCH	2
  #endif
-@@ -377,4 +417,381 @@ TEST(dispatch_range)
+@@ -377,4 +418,466 @@ TEST(dispatch_range)
  	SYSCALL_DISPATCH_OFF(glob_sel);
  }
  
@@ -522,7 +526,7 @@ index b855c60..158a052 100644
 +	it.it_value.tv_usec = 200;
 +	ASSERT_EQ(0, setitimer(ITIMER_REAL, &it, NULL));
 +
-+	for (i = 0; i < 4000; i++) {
++	for (i = 0; i < 200000; i++) {
 +		unsigned long ret;
 +
 +		SYSCALL_DISPATCH_ON(glob_sel);
@@ -532,6 +536,8 @@ index b855c60..158a052 100644
 +				 : "rcx", "r11", "memory");
 +		EXPECT_TRUE(ret == 0x1337c0deUL ||
 +			    ret == (unsigned long)-ENOSYS);
++		if (i >= 4000 && tramp_sigalrm_hits >= 5)
++			break;
 +	}
 +	SYSCALL_DISPATCH_OFF(glob_sel);
 +
@@ -543,6 +549,89 @@ index b855c60..158a052 100644
 +	EXPECT_GT(tramp_hits, 2000UL);
 +	EXPECT_EQ(erestartsys_nr, tramp_seen_rax);
 +	EXPECT_GT(tramp_sigalrm_hits, 0);
++}
++
++TEST(trampoline_ptrace_syscall_no_spurious_exit)
++{
++	int sys_stops = 0;
++	int spurious_stops = 0;
++	pid_t pid;
++	int status;
++
++	if (!probe_trampoline_support(_metadata, (uintptr_t)&sud_test_trampoline))
++		return;
++
++	pid = fork();
++	ASSERT_GE(pid, 0);
++
++	if (pid == 0) {
++		unsigned long ret;
++
++		memset(&tramp_cb, 0, sizeof(tramp_cb));
++		tramp_cb.flags = PR_SYS_DISPATCH_EXCLUSIVE_ON;
++		tramp_cb.selector_ptr = (uintptr_t)&glob_sel;
++		tramp_cb.trampoline_rip = (uintptr_t)&sud_test_trampoline;
++		tramp_hits = 0;
++
++		SYSCALL_DISPATCH_OFF(glob_sel);
++		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
++			_exit(2);
++		raise(SIGSTOP);
++
++		if (prctl(PR_SET_SYSCALL_USER_DISPATCH,
++			  PR_SYS_DISPATCH_TRAMPOLINE_ON, 0, 0, &tramp_cb) != 0)
++			_exit(3);
++
++		SYSCALL_DISPATCH_ON(glob_sel);
++		__asm__ volatile("syscall\n\t"
++				 : "=a"(ret)
++				 : "a"((unsigned long)MAGIC_SYSCALL_1)
++				 : "rcx", "r11", "memory");
++		SYSCALL_DISPATCH_OFF(glob_sel);
++
++		if (prctl(PR_SET_SYSCALL_USER_DISPATCH,
++			  PR_SYS_DISPATCH_OFF, 0, 0, 0) != 0)
++			_exit(4);
++		if (ret != 0x1337c0deUL || tramp_hits != 1)
++			_exit(5);
++		raise(SIGSTOP);
++		_exit(0);
++	}
++
++	ASSERT_EQ(pid, waitpid(pid, &status, 0));
++	ASSERT_TRUE(WIFSTOPPED(status));
++	ASSERT_EQ(0, ptrace(PTRACE_SETOPTIONS, pid, NULL,
++			    (void *)PTRACE_O_TRACESYSGOOD));
++	ASSERT_EQ(0, ptrace(PTRACE_SYSCALL, pid, NULL, NULL));
++
++	while (waitpid(pid, &status, 0) == pid) {
++		if (WIFEXITED(status) || WIFSIGNALED(status))
++			break;
++		if (WIFSTOPPED(status)) {
++			int sig = WSTOPSIG(status);
++
++			if (sig == (SIGTRAP | 0x80)) {
++				struct user_regs_struct regs;
++
++				if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0 &&
++				    (regs.rip == (unsigned long)&sud_test_trampoline ||
++				     (long)regs.orig_rax == -1L ||
++				     regs.rax == (unsigned long)MAGIC_SYSCALL_1))
++					spurious_stops++;
++				sys_stops++;
++				ptrace(PTRACE_SYSCALL, pid, NULL, NULL);
++			} else if (sig == SIGSTOP) {
++				ptrace(PTRACE_CONT, pid, NULL, NULL);
++			} else {
++				ptrace(PTRACE_SYSCALL, pid, NULL, (void *)(long)sig);
++			}
++		}
++	}
++
++	EXPECT_TRUE(WIFEXITED(status));
++	EXPECT_EQ(0, WEXITSTATUS(status));
++	EXPECT_EQ(0, spurious_stops);
++	EXPECT_EQ(0, sys_stops & 1);
 +}
 +#endif
 +

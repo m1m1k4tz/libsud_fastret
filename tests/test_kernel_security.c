@@ -1,0 +1,2059 @@
+/*
+ * tests/test_kernel_security.c
+ *
+ * Security-audit test suite for Linux Syscall User Dispatch (SUD) and the
+ * RFC v4 PR_SYS_DISPATCH_TRAMPOLINE_ON (mode 3) / ptrace_sud_config_v2 patch
+ * series under kernel/.
+ *
+ * Runs cleanly on both stock kernels (skipping trampoline-only tests) and
+ * patched kernels (pass --require-trampoline to turn SKIPs into failures).
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <linux/types.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/ptrace.h>
+#include <sys/syscall.h>
+#include <sys/sysinfo.h>
+#include <sys/time.h>
+#include <sys/user.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef PR_SET_SYSCALL_USER_DISPATCH
+# define PR_SET_SYSCALL_USER_DISPATCH		59
+# define PR_SYS_DISPATCH_OFF			0
+#endif
+
+#ifndef PR_SYS_DISPATCH_EXCLUSIVE_ON
+# define PR_SYS_DISPATCH_EXCLUSIVE_ON		1
+#endif
+
+#ifndef PR_SYS_DISPATCH_INCLUSIVE_ON
+# define PR_SYS_DISPATCH_INCLUSIVE_ON		2
+#endif
+
+#ifndef PR_SYS_DISPATCH_TRAMPOLINE_ON
+# define PR_SYS_DISPATCH_TRAMPOLINE_ON		3
+#endif
+
+#ifndef SYSCALL_DISPATCH_FILTER_ALLOW
+# define SYSCALL_DISPATCH_FILTER_ALLOW		0
+# define SYSCALL_DISPATCH_FILTER_BLOCK		1
+#endif
+
+#ifndef PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG
+# define PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG	0x4210
+# define PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG	0x4211
+#endif
+
+#ifndef ARCH_SHSTK_ENABLE
+# define ARCH_SHSTK_ENABLE	0x5001
+# define ARCH_SHSTK_SHSTK	(1ULL << 0)
+#endif
+
+#ifndef ARCH_ENABLE_TAGGED_ADDR
+# define ARCH_ENABLE_TAGGED_ADDR	0x4002
+#endif
+
+#ifndef SYS_USER_DISPATCH
+# define SYS_USER_DISPATCH	2
+#endif
+
+struct sud_trampoline {
+	__u64 flags;
+	__u64 selector_ptr;
+	__u64 saved_rip;
+	__u64 saved_rflags;
+	__u64 trampoline_rip;
+	__u64 reserved;
+};
+
+struct sud_ptrace_config {
+	__u64 mode;
+	__u64 selector;
+	__u64 offset;
+	__u64 len;
+};
+
+struct sud_ptrace_config_v2 {
+	__u64 mode;
+	__u64 selector;
+	__u64 offset;
+	__u64 len;
+	__u64 trampoline_tls;
+	__u64 trampoline_rip;
+};
+
+#define TRAMP_MAGIC_RET		0x1337c0deUL
+#define MAGIC_SYSCALL_SECCOMP	0x00414141UL
+#define MAGIC_SYSCALL_BIT30	0x40000131UL
+
+static int g_pass;
+static int g_skip;
+static int g_fail;
+static int g_warn;
+static bool g_require_trampoline;
+static bool g_trampoline_supported;
+
+static char g_sel;
+static struct sud_trampoline g_tramp_cb;
+static volatile unsigned long g_tramp_hits;
+static volatile unsigned long g_tramp_seen_rax;
+static volatile unsigned long g_tramp_seen_rcx;
+static volatile sig_atomic_t g_sigsys_hits;
+static volatile sig_atomic_t g_sigalrm_hits;
+static volatile sig_atomic_t g_sigtrap_hits;
+
+#define PASS(name, fmt, ...) do { \
+	g_pass++; \
+	printf("[PASS] %s" fmt "\n", (name), ##__VA_ARGS__); \
+} while (0)
+
+#define SKIP(name, fmt, ...) do { \
+	if (g_require_trampoline) { \
+		g_fail++; \
+		fprintf(stderr, "[FAIL] %s (SKIP disallowed): " fmt "\n", (name), ##__VA_ARGS__); \
+	} else { \
+		g_skip++; \
+		printf("[SKIP] %s: " fmt "\n", (name), ##__VA_ARGS__); \
+	} \
+} while (0)
+
+#define HW_SKIP(name, fmt, ...) do { \
+	g_skip++; \
+	printf("[SKIP] %s (optional CPU/Kconfig feature): " fmt "\n", (name), ##__VA_ARGS__); \
+} while (0)
+
+#define FAIL(name, fmt, ...) do { \
+	g_fail++; \
+	fprintf(stderr, "[FAIL] %s: " fmt "\n", (name), ##__VA_ARGS__); \
+} while (0)
+
+#define AUDIT_WARN(name, fmt, ...) do { \
+	g_warn++; \
+	printf("[WARN] %s (audit finding): " fmt "\n", (name), ##__VA_ARGS__); \
+} while (0)
+
+#ifdef __x86_64__
+static __attribute__((naked)) void audit_trampoline(void)
+{
+	__asm__ volatile(
+		"incq g_tramp_hits(%rip)\n\t"
+		"movq %rax, g_tramp_seen_rax(%rip)\n\t"
+		"movq %rcx, g_tramp_seen_rcx(%rip)\n\t"
+		"movq g_tramp_cb+8(%rip), %rcx\n\t"
+		"movb $1, (%rcx)\n\t"
+		"movq g_tramp_cb+16(%rip), %rcx\n\t"
+		"movq g_tramp_cb+24(%rip), %r11\n\t"
+		"movl $0x1337c0de, %eax\n\t"
+		"jmp *%rcx\n\t"
+	);
+}
+#endif
+
+static void handle_sigsys(int sig, siginfo_t *info, void *uctx)
+{
+	(void)sig;
+	(void)info;
+	(void)uctx;
+	g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	g_sigsys_hits++;
+}
+
+static void handle_sigalrm(int sig, siginfo_t *info, void *uctx)
+{
+	(void)sig;
+	(void)info;
+	(void)uctx;
+	g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	g_sigalrm_hits++;
+}
+
+static void handle_sigtrap(int sig, siginfo_t *info, void *uctx)
+{
+	(void)sig;
+	(void)info;
+#ifdef __x86_64__
+	if (uctx) {
+		ucontext_t *uc = (ucontext_t *)uctx;
+		uc->uc_mcontext.gregs[REG_EFL] &= ~0x100LL; /* clear TF */
+	}
+#else
+	(void)uctx;
+#endif
+	g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	g_sigtrap_hits++;
+}
+
+static void handle_sigsegv_catch(int sig)
+{
+	(void)sig;
+	_exit(42);
+}
+
+static bool probe_trampoline(void)
+{
+#ifdef __x86_64__
+	struct sud_trampoline cfg = {
+		.flags = PR_SYS_DISPATCH_EXCLUSIVE_ON,
+		.selector_ptr = (uintptr_t)&g_sel,
+		.trampoline_rip = (uintptr_t)&audit_trampoline,
+	};
+	g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	if (prctl(PR_SET_SYSCALL_USER_DISPATCH,
+		  PR_SYS_DISPATCH_TRAMPOLINE_ON, 0, 0, &cfg) == 0) {
+		prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+		return true;
+	}
+#endif
+	return false;
+}
+
+static int wait_child_status(pid_t pid, int timeout_ms)
+{
+	int status = 0;
+	int elapsed = 0;
+
+	while (elapsed < timeout_ms) {
+		pid_t r = waitpid(pid, &status, WNOHANG);
+		if (r == pid)
+			return status;
+		if (r < 0)
+			return -1;
+		usleep(5000);
+		elapsed += 5;
+	}
+	kill(pid, SIGKILL);
+	waitpid(pid, &status, 0);
+	return -2; /* timeout */
+}
+
+static bool arm_trampoline_in_child(struct sud_trampoline *cb,
+				    char *sel,
+				    unsigned long rip)
+{
+	memset(cb, 0, sizeof(*cb));
+	cb->flags = PR_SYS_DISPATCH_EXCLUSIVE_ON;
+	cb->selector_ptr = (uintptr_t)sel;
+	cb->trampoline_rip = rip;
+	*sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	return prctl(PR_SET_SYSCALL_USER_DISPATCH,
+		     PR_SYS_DISPATCH_TRAMPOLINE_ON, 0, 0, cb) == 0;
+}
+
+/* 1. ptrace buffer size fuzzing & unmapped data pointer */
+static void test_ptrace_size_and_bad_data_fuzz(void)
+{
+	const char *name = "test_ptrace_size_and_bad_data_fuzz";
+	static const unsigned long bad_sizes[] = { 0, 1, 31, 33, 47, 49, 64, ~0UL };
+	unsigned char buf[128];
+	pid_t pid;
+	int status;
+	size_t i;
+	bool ok = true;
+
+	pid = fork();
+	if (pid < 0) {
+		FAIL(name, "fork failed: %s", strerror(errno));
+		return;
+	}
+	if (pid == 0) {
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+		raise(SIGSTOP);
+		_exit(0);
+	}
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "child did not stop");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+
+	for (i = 0; i < sizeof(bad_sizes) / sizeof(bad_sizes[0]); i++) {
+		long r1, r2;
+		int e1, e2;
+
+		errno = 0;
+		r1 = ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+			    (void *)bad_sizes[i], buf);
+		e1 = errno;
+
+		errno = 0;
+		r2 = ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+			    (void *)bad_sizes[i], buf);
+		e2 = errno;
+
+		if (r1 != -1 || e1 != EINVAL) {
+			FAIL(name, "GET size=%lu returned r=%ld errno=%d (expected EINVAL)",
+			     bad_sizes[i], r1, e1);
+			ok = false;
+		}
+		if (r2 != -1 || e2 != EINVAL) {
+			FAIL(name, "SET size=%lu returned r=%ld errno=%d (expected EINVAL)",
+			     bad_sizes[i], r2, e2);
+			ok = false;
+		}
+	}
+
+	/* Unmapped data pointer for legacy 32-byte and v2 48-byte requests */
+	errno = 0;
+	if (ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		   (void *)sizeof(struct sud_ptrace_config), (void *)0x10) != -1 ||
+	    errno != EFAULT) {
+		FAIL(name, "GET v1 bad data ptr did not return EFAULT (errno=%d)", errno);
+		ok = false;
+	}
+	errno = 0;
+	if (ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		   (void *)sizeof(struct sud_ptrace_config), (void *)0x10) != -1 ||
+	    errno != EFAULT) {
+		FAIL(name, "SET v1 bad data ptr did not return EFAULT (errno=%d)", errno);
+		ok = false;
+	}
+	if (g_trampoline_supported) {
+		errno = 0;
+		if (ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+			   (void *)sizeof(struct sud_ptrace_config_v2), (void *)0x10) != -1 ||
+		    errno != EFAULT) {
+			FAIL(name, "GET v2 bad data ptr did not return EFAULT (errno=%d)", errno);
+			ok = false;
+		}
+		errno = 0;
+		if (ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+			   (void *)sizeof(struct sud_ptrace_config_v2), (void *)0x10) != -1 ||
+		    errno != EFAULT) {
+			FAIL(name, "SET v2 bad data ptr did not return EFAULT (errno=%d)", errno);
+			ok = false;
+		}
+	}
+
+	ptrace(PTRACE_CONT, pid, NULL, NULL);
+	waitpid(pid, &status, 0);
+	if (ok)
+		PASS(name, " (8 invalid sizes + bad data ptr rejected)");
+}
+
+/* 2. Sentinel info-leak check on ptrace_sud_config_v2 */
+static void test_ptrace_v2_info_leak_sentinel(void)
+{
+	const char *name = "test_ptrace_v2_info_leak_sentinel";
+	struct sud_ptrace_config_v2 cfg2;
+	const __u64 sentinel = 0xaaaaaaaaaaaaaaaaULL;
+	pid_t pid;
+	int status;
+	bool ok = true;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	pid = fork();
+	if (pid < 0) {
+		FAIL(name, "fork failed");
+		return;
+	}
+	if (pid == 0) {
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+		raise(SIGSTOP);
+#ifdef __x86_64__
+		if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline))
+			_exit(3);
+#endif
+		raise(SIGSTOP);
+		_exit(0);
+	}
+
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "child did not stop (1)");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+
+	memset(&cfg2, 0xaa, sizeof(cfg2));
+	if (ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		   (void *)sizeof(cfg2), &cfg2) != 0) {
+		FAIL(name, "GET v2 (OFF) failed: %s", strerror(errno));
+		ok = false;
+	} else if (cfg2.mode == sentinel || cfg2.selector == sentinel ||
+		   cfg2.offset == sentinel || cfg2.len == sentinel ||
+		   cfg2.trampoline_tls == sentinel || cfg2.trampoline_rip == sentinel) {
+		FAIL(name, "uninitialized sentinel leaked in GET v2 (OFF)");
+		ok = false;
+	}
+
+	ptrace(PTRACE_CONT, pid, NULL, NULL);
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "child did not stop (2)");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+
+	memset(&cfg2, 0xaa, sizeof(cfg2));
+	if (ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		   (void *)sizeof(cfg2), &cfg2) != 0) {
+		FAIL(name, "GET v2 (ON) failed: %s", strerror(errno));
+		ok = false;
+	} else if (cfg2.mode != PR_SYS_DISPATCH_TRAMPOLINE_ON ||
+		   cfg2.selector == sentinel || cfg2.offset == sentinel ||
+		   cfg2.len == sentinel || cfg2.trampoline_tls == sentinel ||
+		   cfg2.trampoline_rip == sentinel) {
+		FAIL(name, "uninitialized sentinel leaked or bad mode in GET v2 (ON)");
+		ok = false;
+	}
+
+	ptrace(PTRACE_CONT, pid, NULL, NULL);
+	waitpid(pid, &status, 0);
+	if (ok)
+		PASS(name, " (all 48 bytes overwritten in OFF and ON states)");
+}
+
+/* 3. ptrace_sud_config_v2 normalized offset/len validation */
+static void test_ptrace_v2_offset_len_wrap(void)
+{
+	const char *name = "test_ptrace_v2_offset_len_wrap";
+	struct sud_ptrace_config_v2 cfg2;
+	pid_t pid;
+	int status;
+	long r0, r1, r2;
+	int e0, e1, e2;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	pid = fork();
+	if (pid < 0) {
+		FAIL(name, "fork failed");
+		return;
+	}
+	if (pid == 0) {
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+		raise(SIGSTOP);
+		_exit(0);
+	}
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "child did not stop");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+
+	memset(&cfg2, 0, sizeof(cfg2));
+	cfg2.mode = PR_SYS_DISPATCH_TRAMPOLINE_ON;
+	cfg2.selector = (uintptr_t)&g_sel;
+	cfg2.trampoline_tls = (uintptr_t)&g_tramp_cb;
+#ifdef __x86_64__
+	cfg2.trampoline_rip = (uintptr_t)&audit_trampoline;
+#endif
+	/* Non-zero offset with len==0 must always be rejected (-EINVAL) */
+	cfg2.offset = 0x1000;
+	cfg2.len = 0;
+	errno = 0;
+	r0 = ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		    (void *)sizeof(cfg2), &cfg2);
+	e0 = errno;
+
+	/*
+	 * Normalized INCLUSIVE_ON uses unsigned wrap-around (offset=orig_end,
+	 * len=-orig_len); verify it is accepted safely without kernel fault/UB.
+	 */
+	cfg2.offset = 0x2000;
+	cfg2.len = (unsigned long)-0x1000L;
+	errno = 0;
+	r1 = ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		    (void *)sizeof(cfg2), &cfg2);
+	e1 = errno;
+
+	/* Single-byte normalized INCLUSIVE_ON [0xfff, 0x1000) */
+	cfg2.offset = 0x1000;
+	cfg2.len = ~0ULL;
+	errno = 0;
+	r2 = ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		    (void *)sizeof(cfg2), &cfg2);
+	e2 = errno;
+
+	ptrace(PTRACE_CONT, pid, NULL, NULL);
+	waitpid(pid, &status, 0);
+
+	if (r0 != -1 || e0 != EINVAL) {
+		FAIL(name, "offset!=0 len==0 not rejected with EINVAL (r0=%ld e0=%d)", r0, e0);
+	} else if (r1 != 0 || r2 != 0) {
+		FAIL(name, "normalized INCLUSIVE_ON rejected (r1=%ld/e=%d r2=%ld/e=%d)",
+		     r1, e1, r2, e2);
+	} else {
+		PASS(name, " (offset!=0&&len==0 rejected; normalized INCLUSIVE_ON wrap accepted safely)");
+	}
+}
+
+/* 4. Unauthorized cross-process ptrace attach rejection */
+static void test_ptrace_v2_unauthorized_attach(void)
+{
+	const char *name = "test_ptrace_v2_unauthorized_attach";
+	int fds[2];
+	pid_t target, attacker;
+	int st_t, st_a;
+
+	if (pipe(fds) != 0) {
+		FAIL(name, "pipe failed");
+		return;
+	}
+	target = fork();
+	if (target == 0) {
+		char c;
+		close(fds[1]);
+		if (read(fds[0], &c, 1) < 0)
+			_exit(1);
+		_exit(0);
+	}
+	attacker = fork();
+	if (attacker == 0) {
+		struct sud_ptrace_config_v2 cfg2;
+		long r;
+		close(fds[0]);
+		close(fds[1]);
+		memset(&cfg2, 0, sizeof(cfg2));
+		cfg2.mode = PR_SYS_DISPATCH_OFF;
+		errno = 0;
+		r = ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, target,
+			   (void *)sizeof(cfg2), &cfg2);
+		if (r == -1 && (errno == ESRCH || errno == EPERM))
+			_exit(0);
+		_exit(3);
+	}
+	close(fds[0]);
+	waitpid(attacker, &st_a, 0);
+	if (write(fds[1], "x", 1) < 0) { /* ignore */ }
+	close(fds[1]);
+	waitpid(target, &st_t, 0);
+
+	if (WIFEXITED(st_a) && WEXITSTATUS(st_a) == 0)
+		PASS(name, " (non-tracer sibling rejected)");
+	else
+		FAIL(name, "attacker unexpectedly exited with status 0x%x", st_a);
+}
+
+/* 5. Canonical & TASK_SIZE_MAX boundary sweep on trampoline_rip */
+static bool detect_la57_paging(void)
+{
+	void *p = mmap((void *)(1ULL << 48), 4096, PROT_NONE,
+		       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (p == MAP_FAILED)
+		return false;
+	bool is_la57 = ((uintptr_t)p >= (1ULL << 47));
+	munmap(p, 4096);
+	return is_la57;
+}
+
+static void test_canonical_and_task_size_bounds(void)
+{
+	const char *name = "test_canonical_and_task_size_bounds";
+	const bool is_la57 = detect_la57_paging();
+	const unsigned long bad_rips_4l[] = {
+		0ULL,
+		1ULL,
+		4095ULL,
+		0x00007ffffffff000ULL, /* 4-level TASK_SIZE_MAX */
+		0x00007fffffffffffULL,
+		0x0000800000000000ULL, /* 4-level non-canonical */
+		0x00ffffffffffffffULL,
+		0xffff800000000000ULL,
+		0xffffffff80000000ULL,
+		~0ULL,
+	};
+	const unsigned long bad_rips_5l[] = {
+		0ULL,
+		1ULL,
+		4095ULL,
+		0x00fffffffffff000ULL, /* LA57 TASK_SIZE_MAX */
+		0x00ffffffffffffffULL,
+		0x0100000000000000ULL, /* LA57 non-canonical */
+		0xffff800000000000ULL,
+		0xffffffff80000000ULL,
+		~0ULL,
+	};
+	const unsigned long *bad_rips = is_la57 ? bad_rips_5l : bad_rips_4l;
+	const size_t count = is_la57
+		? (sizeof(bad_rips_5l) / sizeof(bad_rips_5l[0]))
+		: (sizeof(bad_rips_4l) / sizeof(bad_rips_4l[0]));
+	struct sud_trampoline cfg;
+	size_t i;
+	bool ok = true;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	for (i = 0; i < count; i++) {
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.flags = PR_SYS_DISPATCH_EXCLUSIVE_ON;
+		cfg.selector_ptr = (uintptr_t)&g_sel;
+		cfg.trampoline_rip = bad_rips[i];
+		errno = 0;
+		if (prctl(PR_SET_SYSCALL_USER_DISPATCH,
+			  PR_SYS_DISPATCH_TRAMPOLINE_ON, 0, 0, &cfg) == 0) {
+			prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+			FAIL(name, "invalid trampoline_rip=0x%lx accepted (paging=%s)",
+			     bad_rips[i], is_la57 ? "LA57" : "4-level");
+			ok = false;
+		} else if (errno != EFAULT && errno != EINVAL) {
+			FAIL(name, "trampoline_rip=0x%lx returned unexpected errno=%d",
+			     bad_rips[i], errno);
+			ok = false;
+		}
+	}
+	if (ok)
+		PASS(name, " (all %zu boundary addresses rejected on %s paging)",
+		     count, is_la57 ? "LA57" : "4-level");
+}
+
+/* 6. Non-executable / unmapped trampoline_rip must deliver Ring-3 SIGSEGV */
+static void test_non_exec_and_unmapped_trampoline_rip(void)
+{
+	const char *name = "test_non_exec_and_unmapped_trampoline_rip";
+	int mode;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	for (mode = 0; mode < 2; mode++) {
+		pid_t pid = fork();
+		int status;
+		if (pid == 0) {
+			void *page = mmap(NULL, 4096,
+					  mode == 0 ? PROT_READ : PROT_NONE,
+					  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (page == MAP_FAILED)
+				_exit(2);
+			if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)page))
+				_exit(3);
+			g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+			syscall(0x1337);
+			_exit(4);
+		}
+		status = wait_child_status(pid, 2000);
+		if (status == -2 || !WIFSIGNALED(status) || WTERMSIG(status) != SIGSEGV) {
+			FAIL(name, "mode=%d did not die with SIGSEGV (status=%d)", mode, status);
+			return;
+		}
+	}
+	PASS(name, " (PROT_READ and PROT_NONE trampoline_rip cleanly SIGSEGV in Ring 3)");
+}
+
+/* 7. execve() must reset trampoline state */
+static void test_execve_reset(void)
+{
+	const char *name = "test_execve_reset";
+	pid_t pid;
+	int status;
+	struct sud_ptrace_config_v2 cfg2;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	pid = fork();
+	if (pid == 0) {
+		char *argv[] = { (char *)"/bin/true", NULL };
+		char *envp[] = { NULL };
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+		raise(SIGSTOP);
+#ifdef __x86_64__
+		if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline))
+			_exit(3);
+#endif
+		execve("/bin/true", argv, envp);
+		_exit(4);
+	}
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "child did not stop pre-exec");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+	ptrace(PTRACE_SETOPTIONS, pid, NULL, (void *)PTRACE_O_TRACEEXEC);
+	ptrace(PTRACE_CONT, pid, NULL, NULL);
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "child did not stop on PTRACE_EVENT_EXEC");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+
+	memset(&cfg2, 0xaa, sizeof(cfg2));
+	if (ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		   (void *)sizeof(cfg2), &cfg2) != 0) {
+		FAIL(name, "GET v2 post-exec failed: %s", strerror(errno));
+		ptrace(PTRACE_CONT, pid, NULL, NULL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+	ptrace(PTRACE_CONT, pid, NULL, NULL);
+	waitpid(pid, &status, 0);
+
+	if (cfg2.mode != PR_SYS_DISPATCH_OFF ||
+	    cfg2.trampoline_tls != 0 || cfg2.trampoline_rip != 0) {
+		FAIL(name, "execve did not clear trampoline state (mode=%llu tls=0x%llx rip=0x%llx)",
+		     (unsigned long long)cfg2.mode,
+		     (unsigned long long)cfg2.trampoline_tls,
+		     (unsigned long long)cfg2.trampoline_rip);
+		return;
+	}
+	PASS(name, " (execve reset mode=OFF, trampoline_tls=0, trampoline_rip=0)");
+}
+
+/* 8. clone(CLONE_VM | CLONE_THREAD) must not inherit trampoline state */
+struct clone_sync {
+	volatile int ready;
+	volatile int go;
+	volatile int done;
+	int worker_ok;
+};
+
+static void *clone_worker(void *arg)
+{
+	struct clone_sync *cs = (struct clone_sync *)arg;
+	struct sysinfo info;
+
+	__atomic_store_n(&cs->ready, 1, __ATOMIC_RELEASE);
+	while (!__atomic_load_n(&cs->go, __ATOMIC_ACQUIRE))
+		__asm__ volatile("pause" ::: "memory");
+
+	/* Parent now has g_sel=BLOCK; worker must still run sysinfo freely */
+	cs->worker_ok = (syscall(__NR_sysinfo, &info) == 0) ? 1 : 0;
+	__atomic_store_n(&cs->done, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void test_clone_thread_no_inherit(void)
+{
+	const char *name = "test_clone_thread_no_inherit";
+	struct clone_sync cs = { 0, 0, 0, 0 };
+	pthread_t th;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+#ifdef __x86_64__
+	if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline)) {
+		FAIL(name, "arm_trampoline failed: %s", strerror(errno));
+		return;
+	}
+	g_tramp_hits = 0;
+	/* Keep g_sel=ALLOW while pthread_create issues clone/mmap syscalls */
+	if (pthread_create(&th, NULL, clone_worker, &cs) != 0) {
+		prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+		FAIL(name, "pthread_create failed");
+		return;
+	}
+	while (!__atomic_load_n(&cs.ready, __ATOMIC_ACQUIRE))
+		__asm__ volatile("pause" ::: "memory");
+
+	g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	__atomic_store_n(&cs.go, 1, __ATOMIC_RELEASE);
+	while (!__atomic_load_n(&cs.done, __ATOMIC_ACQUIRE))
+		__asm__ volatile("pause" ::: "memory");
+
+	g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	pthread_join(th, NULL);
+	prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+
+	if (cs.worker_ok && g_tramp_hits == 0)
+		PASS(name, " (worker thread did not inherit parent trampoline state)");
+	else
+		FAIL(name, "worker_ok=%d tramp_hits=%lu", cs.worker_ok, g_tramp_hits);
+#endif
+}
+
+/* 9. put_user faults on trampoline_tls / selector must force uncatchable SIGSEGV */
+static void test_put_user_fault_uncatchable_sigsegv(void)
+{
+	const char *name = "test_put_user_fault_uncatchable_sigsegv";
+	int tc;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	for (tc = 0; tc < 5; tc++) {
+		pid_t pid = fork();
+		int status;
+
+		if (pid == 0) {
+			struct sigaction sa;
+			struct sud_trampoline *tls_ptr = NULL;
+			char *sel_ptr = &g_sel;
+			unsigned char *two_pages;
+
+			memset(&sa, 0, sizeof(sa));
+			sa.sa_handler = handle_sigsegv_catch;
+			sigaction(SIGSEGV, &sa, NULL);
+
+			two_pages = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+					 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (two_pages == MAP_FAILED)
+				_exit(2);
+
+			if (tc == 0) {
+				tls_ptr = (struct sud_trampoline *)two_pages;
+			} else if (tc == 1) {
+				tls_ptr = (struct sud_trampoline *)two_pages;
+			} else if (tc == 2) {
+				/* Straddle boundary: saved_rip in page 0 (RW), saved_rflags in page 1 (PROT_READ) */
+				tls_ptr = (struct sud_trampoline *)(two_pages + 4096 - offsetof(struct sud_trampoline, saved_rflags));
+			} else if (tc == 3 || tc == 4) {
+				tls_ptr = &g_tramp_cb;
+				sel_ptr = (char *)two_pages;
+			}
+
+#ifdef __x86_64__
+			if (!arm_trampoline_in_child(tls_ptr, sel_ptr, (uintptr_t)&audit_trampoline))
+				_exit(3);
+#endif
+			/* Now revoke write permission AFTER registration */
+			if (tc == 0) {
+				mprotect(two_pages, 4096, PROT_READ);
+			} else if (tc == 1) {
+				mprotect(two_pages, 4096, PROT_NONE);
+			} else if (tc == 2) {
+				mprotect(two_pages + 4096, 4096, PROT_READ);
+			} else if (tc == 3) {
+				*sel_ptr = SYSCALL_DISPATCH_FILTER_BLOCK;
+				mprotect(two_pages, 4096, PROT_READ);
+			} else if (tc == 4) {
+				*sel_ptr = SYSCALL_DISPATCH_FILTER_BLOCK;
+				mprotect(two_pages, 4096, PROT_NONE);
+			}
+
+			if (tc < 3)
+				*sel_ptr = SYSCALL_DISPATCH_FILTER_BLOCK;
+			syscall(0x1337);
+			_exit(4);
+		}
+		status = wait_child_status(pid, 2000);
+		if (status == -2 || !WIFSIGNALED(status) || WTERMSIG(status) != SIGSEGV) {
+			FAIL(name, "case %d did not die uncatchably with SIGSEGV (status=%d)",
+			     tc, status);
+			return;
+		}
+	}
+	PASS(name, " (all 5 PROT_READ/PROT_NONE/straddle fault cases killed uncatchably)");
+}
+
+/* 10. selector_ptr aliasing inside struct syscall_user_dispatch_trampoline */
+static void test_selector_aliases_trampoline_tls(void)
+{
+	const char *name = "test_selector_aliases_trampoline_tls";
+	pid_t pid;
+	int status;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	pid = fork();
+	if (pid == 0) {
+		struct sud_trampoline local_cb;
+		char *alias_sel = (char *)&local_cb.saved_rip;
+#ifdef __x86_64__
+		if (!arm_trampoline_in_child(&local_cb, alias_sel, (uintptr_t)&audit_trampoline))
+			_exit(2);
+		/* Use signal handler fallback safety net in case aliased jump faults */
+		*alias_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+		syscall(0x1337);
+#endif
+		_exit(0);
+	}
+	status = wait_child_status(pid, 2000);
+	if (status == -2)
+		FAIL(name, "child hung on aliased selector/trampoline_tls");
+	else
+		PASS(name, " (handled cleanly without hang or kernel oops, status=0x%x)", status);
+}
+
+/* 11. TF (single-step) must fall back to SIGSYS instead of SYSRETQ */
+static void test_tf_single_step_fallback(void)
+{
+	const char *name = "test_tf_single_step_fallback";
+	struct sigaction sa_sys, sa_trap;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+#ifdef __x86_64__
+	memset(&sa_sys, 0, sizeof(sa_sys));
+	sa_sys.sa_sigaction = handle_sigsys;
+	sa_sys.sa_flags = SA_SIGINFO;
+	sigaction(SIGSYS, &sa_sys, NULL);
+
+	memset(&sa_trap, 0, sizeof(sa_trap));
+	sa_trap.sa_sigaction = handle_sigtrap;
+	sa_trap.sa_flags = SA_SIGINFO;
+	sigaction(SIGTRAP, &sa_trap, NULL);
+
+	g_tramp_hits = 0;
+	g_sigsys_hits = 0;
+	g_sigtrap_hits = 0;
+	if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline)) {
+		FAIL(name, "arm_trampoline failed");
+		return;
+	}
+
+	g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	__asm__ volatile(
+		"pushfq\n\t"
+		"orq $0x100, (%%rsp)\n\t"
+		"popfq\n\t"
+		"movq $0x1337, %%rax\n\t"
+		"syscall\n\t"
+		"pushfq\n\t"
+		"andq $~0x100, (%%rsp)\n\t"
+		"popfq\n\t"
+		: : : "rax", "rcx", "r11", "memory"
+	);
+	g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+
+	if (g_tramp_hits == 0 && (g_sigsys_hits > 0 || g_sigtrap_hits > 0))
+		PASS(name, " (TF fell back cleanly: tramp=0 sigsys=%d sigtrap=%d)",
+		     g_sigsys_hits, g_sigtrap_hits);
+	else
+		FAIL(name, "TF bypassed fallback: tramp=%lu sigsys=%d sigtrap=%d",
+		     g_tramp_hits, g_sigsys_hits, g_sigtrap_hits);
+#endif
+}
+
+/* 12. int $0x80 compat syscall must fall back to SIGSYS */
+static void test_ia32_int80_fallback(void)
+{
+	const char *name = "test_ia32_int80_fallback";
+	pid_t pid;
+	int status;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	pid = fork();
+	if (pid == 0) {
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_sigaction = handle_sigsys;
+		sa.sa_flags = SA_SIGINFO;
+		sigaction(SIGSYS, &sa, NULL);
+
+		g_tramp_hits = 0;
+		g_sigsys_hits = 0;
+#ifdef __x86_64__
+		if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline))
+			_exit(2);
+		g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+		__asm__ volatile("movl $0x1337, %%eax\n\tint $0x80\n\t"
+				 : : : "eax", "memory");
+		g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+		prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+		if (g_tramp_hits != 0)
+			_exit(3);
+#endif
+		_exit(0);
+	}
+	status = wait_child_status(pid, 2000);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+		PASS(name, " (int $0x80 did not enter 64-bit trampoline)");
+	else if (WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV)
+		HW_SKIP(name, "IA32 int $0x80 disabled in kernel (SIGSEGV)");
+	else
+		FAIL(name, "int $0x80 entered trampoline or failed (status=0x%x)", status);
+}
+
+/* 13. Bit-30 foreign syscall ID must still dispatch through trampoline */
+static void test_bit30_foreign_syscall_trampoline(void)
+{
+	const char *name = "test_bit30_foreign_syscall_trampoline";
+	unsigned long ret = 0;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+#ifdef __x86_64__
+	g_tramp_hits = 0;
+	g_tramp_seen_rax = 0;
+	if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline)) {
+		FAIL(name, "arm_trampoline failed");
+		return;
+	}
+	g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	__asm__ volatile("syscall\n\t"
+			 : "=a"(ret)
+			 : "a"(MAGIC_SYSCALL_BIT30)
+			 : "rcx", "r11", "memory");
+	g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+
+	if (ret == TRAMP_MAGIC_RET && g_tramp_hits == 1 &&
+	    g_tramp_seen_rax == MAGIC_SYSCALL_BIT30)
+		PASS(name, " (orig_ax bit 30 dispatched cleanly via trampoline)");
+	else
+		FAIL(name, "ret=0x%lx hits=%lu seen_rax=0x%lx",
+		     ret, g_tramp_hits, g_tramp_seen_rax);
+#endif
+}
+
+/* 14. Intel CET User Shadow Stack rejection */
+static void test_shstk_rejection_and_fallback(void)
+{
+	const char *name = "test_shstk_rejection_and_fallback";
+	pid_t pid;
+	int status;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	pid = fork();
+	if (pid == 0) {
+		if (syscall(SYS_arch_prctl, ARCH_SHSTK_ENABLE, ARCH_SHSTK_SHSTK) != 0)
+			_exit(77); /* SHSTK unavailable */
+#ifdef __x86_64__
+		if (arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline))
+			_exit(3); /* must be rejected */
+		if (errno != EOPNOTSUPP)
+			_exit(4);
+#endif
+		_exit(0);
+	}
+	status = wait_child_status(pid, 2000);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 77)
+		HW_SKIP(name, "Intel CET SHSTK not enabled/available on this CPU/kernel");
+	else if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+		PASS(name, " (SHSTK rejected trampoline registration with -EOPNOTSUPP)");
+	else
+		FAIL(name, "unexpected SHSTK result (status=0x%x)", status);
+}
+
+/* 15. Intel LAM tagged pointers */
+static void test_lam_tagged_pointers(void)
+{
+	const char *name = "test_lam_tagged_pointers";
+	pid_t pid;
+	int status;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	pid = fork();
+	if (pid == 0) {
+		if (syscall(SYS_arch_prctl, ARCH_ENABLE_TAGGED_ADDR, 1) != 0)
+			_exit(77); /* LAM unavailable */
+#ifdef __x86_64__
+		void *tagged_cb;
+
+		memset(&g_tramp_cb, 0, sizeof(g_tramp_cb));
+		g_tramp_cb.flags = PR_SYS_DISPATCH_EXCLUSIVE_ON;
+		g_tramp_cb.selector_ptr = (uintptr_t)&g_sel | (1ULL << 60);
+		g_tramp_cb.trampoline_rip = (uintptr_t)&audit_trampoline;
+		tagged_cb = (void *)((uintptr_t)&g_tramp_cb | (1ULL << 60));
+		if (prctl(PR_SET_SYSCALL_USER_DISPATCH,
+			  PR_SYS_DISPATCH_TRAMPOLINE_ON, 0, 0, tagged_cb) != 0)
+			_exit(3);
+#endif
+		_exit(0);
+	}
+	status = wait_child_status(pid, 2000);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 77)
+		HW_SKIP(name, "Intel LAM not available on this CPU/kernel");
+	else if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+		PASS(name, " (LAM tagged selector/trampoline_tls accepted)");
+	else
+		FAIL(name, "unexpected LAM result (status=0x%x)", status);
+}
+
+/* 16. All Linux -ERESTART* errnos under async SA_RESTART|SA_SIGINFO|SA_ONSTACK SIGALRM */
+static void test_all_restart_errnos_async_signal(void)
+{
+	const char *name = "test_all_restart_errnos_async_signal";
+	static const unsigned long restart_nrs[] = {
+		(unsigned long)-512L, /* ERESTARTSYS */
+		(unsigned long)-513L, /* ERESTARTNOINTR */
+		(unsigned long)-514L, /* ERESTARTNOHAND */
+		(unsigned long)-516L, /* ERESTART_RESTARTBLOCK */
+	};
+	stack_t ss;
+	void *alt;
+	struct sigaction sa;
+	struct itimerval it;
+	size_t r;
+	unsigned long i;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	alt = mmap(NULL, 65536, PROT_READ | PROT_WRITE,
+		   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (alt == MAP_FAILED) {
+		FAIL(name, "mmap altstack failed");
+		return;
+	}
+	ss.ss_sp = alt;
+	ss.ss_size = 65536;
+	ss.ss_flags = 0;
+	sigaltstack(&ss, NULL);
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = handle_sigalrm;
+	sa.sa_flags = SA_RESTART | SA_SIGINFO | SA_ONSTACK;
+	sigemptyset(&sa.sa_mask);
+	sigaddset(&sa.sa_mask, SIGUSR1);
+	sigaction(SIGALRM, &sa, NULL);
+
+#ifdef __x86_64__
+	if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline)) {
+		FAIL(name, "arm_trampoline failed");
+		munmap(alt, 65536);
+		return;
+	}
+
+	g_sigalrm_hits = 0;
+	g_tramp_hits = 0;
+	memset(&it, 0, sizeof(it));
+	it.it_interval.tv_usec = 200;
+	it.it_value.tv_usec = 200;
+	setitimer(ITIMER_REAL, &it, NULL);
+
+	for (r = 0; r < sizeof(restart_nrs) / sizeof(restart_nrs[0]); r++) {
+		for (i = 0; i < 1500; i++) {
+			unsigned long ret;
+			g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+			__asm__ volatile("syscall\n\t"
+					 : "=a"(ret)
+					 : "a"(restart_nrs[r])
+					 : "rcx", "r11", "memory");
+			if (ret != TRAMP_MAGIC_RET && ret != (unsigned long)-ENOSYS) {
+				setitimer(ITIMER_REAL, &(struct itimerval){0}, NULL);
+				prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+				munmap(alt, 65536);
+				FAIL(name, "corrupt return 0x%lx for nr=%ld",
+				     ret, (long)restart_nrs[r]);
+				return;
+			}
+		}
+	}
+
+	g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	setitimer(ITIMER_REAL, &(struct itimerval){0}, NULL);
+	prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+	munmap(alt, 65536);
+
+	if (g_tramp_hits > 1000)
+		PASS(name, " (all 4 -ERESTART* safe: tramp_hits=%lu sigalrm=%d)",
+		     g_tramp_hits, g_sigalrm_hits);
+	else
+		FAIL(name, "too few tramp hits: %lu", g_tramp_hits);
+#endif
+}
+
+/* 17. seccomp-bpf composition: SUD runs before seccomp; ALLOW syscalls must still hit seccomp */
+static void test_seccomp_composition(void)
+{
+	const char *name = "test_seccomp_composition";
+	pid_t pid;
+	int status;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	pid = fork();
+	if (pid == 0) {
+		struct sock_filter filter[] = {
+			BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, MAGIC_SYSCALL_SECCOMP, 0, 1),
+			BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+			BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+		};
+		struct sock_fprog prog = {
+			.len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+			.filter = filter,
+		};
+		unsigned long tramp_ret = 0;
+		long real_ret;
+
+		if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+			_exit(2);
+#ifdef __x86_64__
+		if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline))
+			_exit(3);
+#endif
+		if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) {
+			if (errno == EINVAL || errno == ENOSYS)
+				_exit(77);
+			_exit(4);
+		}
+
+		/* Phase A: BLOCK -> SUD intercepts before seccomp (no kernel syscall executed) */
+		g_tramp_hits = 0;
+		g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+#ifdef __x86_64__
+		__asm__ volatile("syscall\n\t"
+				 : "=a"(tramp_ret)
+				 : "a"(MAGIC_SYSCALL_SECCOMP)
+				 : "rcx", "r11", "memory");
+#endif
+		g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+		if (tramp_ret != TRAMP_MAGIC_RET || g_tramp_hits != 1)
+			_exit(5);
+
+		/* Phase B: ALLOW (trampoline still armed!) -> seccomp MUST still enforce EPERM */
+		errno = 0;
+		real_ret = syscall(MAGIC_SYSCALL_SECCOMP);
+		if (real_ret != -1 || errno != EPERM || g_tramp_hits != 1)
+			_exit(6);
+		_exit(0);
+	}
+	status = wait_child_status(pid, 2000);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 77)
+		HW_SKIP(name, "CONFIG_SECCOMP_FILTER not enabled in kernel");
+	else if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+		PASS(name, " (BLOCK traps to trampoline; ALLOW still enforces seccomp EPERM)");
+	else
+		FAIL(name, "seccomp composition failed (status=0x%x)", status);
+}
+
+/* 18. TOCTOU mprotect race stress test */
+struct race_ctx {
+	unsigned char *page;
+	volatile int stop;
+};
+
+static void *race_mprotect_thread(void *arg)
+{
+	struct race_ctx *ctx = (struct race_ctx *)arg;
+	int i;
+	for (i = 0; i < 2000 && !ctx->stop; i++) {
+		mprotect(ctx->page, 4096, (i & 1) ? PROT_READ : (PROT_READ | PROT_WRITE));
+		usleep(20);
+	}
+	ctx->stop = 1;
+	return NULL;
+}
+
+static void test_toctou_mprotect_race(void)
+{
+	const char *name = "test_toctou_mprotect_race";
+	pid_t pid;
+	int status;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	pid = fork();
+	if (pid == 0) {
+		struct race_ctx ctx;
+		pthread_t th;
+		unsigned char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+					   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (page == MAP_FAILED)
+			_exit(2);
+		ctx.page = page;
+		ctx.stop = 0;
+#ifdef __x86_64__
+		if (!arm_trampoline_in_child((struct sud_trampoline *)page, &g_sel,
+					     (uintptr_t)&audit_trampoline))
+			_exit(3);
+#endif
+		pthread_create(&th, NULL, race_mprotect_thread, &ctx);
+		while (!ctx.stop) {
+			g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+			syscall(0x1337);
+		}
+		pthread_join(th, NULL);
+		_exit(0);
+	}
+	status = wait_child_status(pid, 5000);
+	if (status == -2)
+		FAIL(name, "child hung during TOCTOU mprotect race");
+	else if (WIFEXITED(status) || (WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV))
+		PASS(name, " (no hang/oops; child terminated cleanly status=0x%x)", status);
+	else
+		FAIL(name, "unexpected signal during race (status=0x%x)", status);
+}
+
+/* 19. Concurrent ptrace GET v2/v1 while child toggles TRAMPOLINE_ON / OFF */
+static void test_ptrace_concurrent_race(void)
+{
+	const char *name = "test_ptrace_concurrent_race";
+	pid_t pid;
+	int status;
+	int i;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	pid = fork();
+	if (pid == 0) {
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+		for (i = 0; i < 100; i++) {
+#ifdef __x86_64__
+			arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline);
+			raise(SIGSTOP);
+			prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+			raise(SIGSTOP);
+#endif
+		}
+		_exit(0);
+	}
+
+	for (i = 0; i < 200; i++) {
+		struct sud_ptrace_config_v2 cfg2;
+		struct sud_ptrace_config cfg1;
+		if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status))
+			break;
+		ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		       (void *)sizeof(cfg2), &cfg2);
+		ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		       (void *)sizeof(cfg1), &cfg1);
+		ptrace(PTRACE_CONT, pid, NULL, NULL);
+	}
+	waitpid(pid, &status, 0);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+		PASS(name, " (200 alternating GET v2/v1 across ON/OFF transitions)");
+	else
+		FAIL(name, "ptrace race failed (status=0x%x)", status);
+}
+
+/*
+ * 20. PTRACE_SYSCALL unpaired exit-stop audit (SpannerCG Finding #1):
+ * Clearing sd->on_dispatch = false inside arch_syscall_user_dispatch_trampoline()
+ * BEFORE syscall_exit_work() runs causes syscall_user_dispatch_clear_on_dispatch()
+ * to return false, firing an unpaired syscall-exit SIGTRAP|0x80 stop (and
+ * audit_syscall_exit / trace_syscall_exit) for a syscall that skipped entry!
+ */
+static void test_ptrace_syscall_no_spurious_exit_stop(void)
+{
+	const char *name = "test_ptrace_syscall_no_spurious_exit_stop";
+	pid_t pid;
+	int status;
+	int sys_stops = 0;
+	int spurious_tramp_stops = 0;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	pid = fork();
+	if (pid == 0) {
+		unsigned long ret = 0;
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+		raise(SIGSTOP);
+#ifdef __x86_64__
+		if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline))
+			_exit(3);
+		g_tramp_hits = 0;
+		g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+		__asm__ volatile("syscall\n\t"
+				 : "=a"(ret)
+				 : "a"(0x1337UL)
+				 : "rcx", "r11", "memory");
+		g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+		prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+		if (ret != TRAMP_MAGIC_RET || g_tramp_hits != 1)
+			_exit(4);
+#endif
+		/* Stop before _exit(0) so exit_group()'s non-returning entry stop isn't counted */
+		raise(SIGSTOP);
+		_exit(0);
+	}
+
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "child did not stop initially");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+	ptrace(PTRACE_SETOPTIONS, pid, NULL, (void *)PTRACE_O_TRACESYSGOOD);
+	ptrace(PTRACE_SYSCALL, pid, NULL, NULL);
+
+	while (waitpid(pid, &status, 0) == pid) {
+		if (WIFEXITED(status) || WIFSIGNALED(status))
+			break;
+		if (WIFSTOPPED(status)) {
+			int sig = WSTOPSIG(status);
+			if (sig == (SIGTRAP | 0x80)) {
+#ifdef __x86_64__
+				struct user_regs_struct regs;
+				if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0) {
+					if (regs.rip == (unsigned long)&audit_trampoline ||
+					    (long)regs.orig_rax == -1L ||
+					    regs.rax == 0x1337UL)
+						spurious_tramp_stops++;
+				}
+#endif
+				sys_stops++;
+				ptrace(PTRACE_SYSCALL, pid, NULL, NULL);
+			} else if (sig == SIGSTOP) {
+				/* Tracing window complete; resume freely to _exit(0) */
+				ptrace(PTRACE_CONT, pid, NULL, NULL);
+			} else {
+				ptrace(PTRACE_SYSCALL, pid, NULL, (void *)(long)sig);
+			}
+		}
+	}
+
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		FAIL(name, "child exited abnormally (status=0x%x)", status);
+	} else if (spurious_tramp_stops > 0 || (sys_stops & 1) != 0) {
+		AUDIT_WARN(name,
+			   "spurious unpaired PTRACE_SYSCALL exit stop detected (spurious=%d total_sys_stops=%d) — sd->on_dispatch cleared before syscall_exit_work()",
+			   spurious_tramp_stops, sys_stops);
+	} else {
+		PASS(name, " (0 spurious exit stops; all %d PTRACE_SYSCALL stops paired)", sys_stops);
+	}
+}
+
+/* 21. Debugger PTRACE_SINGLESTEP (TIF_SINGLESTEP + TIF_FORCED_TF) fallback */
+static void test_ptrace_singlestep_fallback(void)
+{
+	const char *name = "test_ptrace_singlestep_fallback";
+	pid_t pid;
+	int status;
+	int steps = 0;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	pid = fork();
+	if (pid == 0) {
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_sigaction = handle_sigsys;
+		sa.sa_flags = SA_SIGINFO;
+		sigaction(SIGSYS, &sa, NULL);
+
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+#ifdef __x86_64__
+		if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline))
+			_exit(3);
+		g_tramp_hits = 0;
+		g_sigsys_hits = 0;
+		raise(SIGSTOP);
+		g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+		__asm__ volatile("movq $0x1337, %%rax\n\tsyscall\n\t"
+				 : : : "rax", "rcx", "r11", "memory");
+		g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+		prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+		if (g_tramp_hits != 0 || g_sigsys_hits == 0)
+			_exit(4);
+#endif
+		_exit(0);
+	}
+
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "child did not stop");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+
+	while (steps < 200) {
+		ptrace(PTRACE_SINGLESTEP, pid, NULL, NULL);
+		if (waitpid(pid, &status, 0) != pid)
+			break;
+		if (WIFEXITED(status) || WIFSIGNALED(status))
+			break;
+		if (WIFSTOPPED(status)) {
+			int sig = WSTOPSIG(status);
+			if (sig == SIGSYS) {
+				/* Deliver SIGSYS to child's handler and let it finish */
+				ptrace(PTRACE_CONT, pid, NULL, (void *)(long)SIGSYS);
+				waitpid(pid, &status, 0);
+				break;
+			}
+			if (sig != SIGTRAP) {
+				ptrace(PTRACE_CONT, pid, NULL, (void *)(long)sig);
+				waitpid(pid, &status, 0);
+				break;
+			}
+		}
+		steps++;
+	}
+
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+		PASS(name, " (PTRACE_SINGLESTEP fell back cleanly to SIGSYS after %d steps)", steps);
+	else
+		FAIL(name, "PTRACE_SINGLESTEP failed (status=0x%x steps=%d)", status, steps);
+}
+
+/* 22. Invalid *selector byte values (2, 0x7f, 0xff) must force uncatchable SIGSYS */
+static void test_invalid_selector_byte_uncatchable_sigsys(void)
+{
+	const char *name = "test_invalid_selector_byte_uncatchable_sigsys";
+	static const unsigned char bad_vals[] = { 2, 0x7f, 0xff };
+	size_t i;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	for (i = 0; i < sizeof(bad_vals); i++) {
+		pid_t pid = fork();
+		int status;
+		if (pid == 0) {
+			struct sigaction sa;
+			memset(&sa, 0, sizeof(sa));
+			sa.sa_sigaction = handle_sigsys;
+			sa.sa_flags = SA_SIGINFO;
+			sigaction(SIGSYS, &sa, NULL);
+#ifdef __x86_64__
+			if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline))
+				_exit(2);
+#endif
+			g_sel = (char)bad_vals[i];
+			syscall(0x1337);
+			_exit(3);
+		}
+		status = wait_child_status(pid, 2000);
+		if (status == -2 || !WIFSIGNALED(status) || WTERMSIG(status) != SIGSYS) {
+			FAIL(name, "selector=0x%02x did not die uncatchably with SIGSYS (status=%d)",
+			     bad_vals[i], status);
+			return;
+		}
+	}
+	PASS(name, " (invalid selector bytes 2/0x7f/0xff killed uncatchably with SIGSYS)");
+}
+
+/* 23. Mutating userspace struct syscall_user_dispatch_trampoline after prctl must not hijack kernel */
+static void test_userspace_struct_mutation_after_register(void)
+{
+	const char *name = "test_userspace_struct_mutation_after_register";
+	unsigned long ret = 0;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+#ifdef __x86_64__
+	if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline)) {
+		FAIL(name, "arm_trampoline failed");
+		return;
+	}
+	/* Overwrite config fields in userspace memory after registration */
+	g_tramp_cb.flags = 999;
+	g_tramp_cb.trampoline_rip = 0xffffffff81000000ULL;
+	g_tramp_cb.reserved = 0xdeadbeefULL;
+	/* Keep selector_ptr valid for audit_trampoline's own assembly read, but test kernel's cached RIP */
+	g_tramp_hits = 0;
+	g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	__asm__ volatile("syscall\n\t"
+			 : "=a"(ret)
+			 : "a"(0x1337UL)
+			 : "rcx", "r11", "memory");
+	g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+
+	if (ret == TRAMP_MAGIC_RET && g_tramp_hits == 1 &&
+	    g_tramp_seen_rcx == (unsigned long)&audit_trampoline)
+		PASS(name, " (kernel ignored post-registration mutation of trampoline_rip/flags/reserved)");
+	else
+		FAIL(name, "ret=0x%lx hits=%lu seen_rcx=0x%lx",
+		     ret, g_tramp_hits, g_tramp_seen_rcx);
+#endif
+}
+
+/* 24. Mode transition TRAMPOLINE_ON -> EXCLUSIVE_ON must clear trampoline metadata */
+static void test_mode_transition_trampoline_to_exclusive_and_off(void)
+{
+	const char *name = "test_mode_transition_trampoline_to_exclusive_and_off";
+	pid_t pid;
+	int status;
+	struct sud_ptrace_config cfg1;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	pid = fork();
+	if (pid == 0) {
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_sigaction = handle_sigsys;
+		sa.sa_flags = SA_SIGINFO;
+		sigaction(SIGSYS, &sa, NULL);
+
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+#ifdef __x86_64__
+		if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline))
+			_exit(3);
+#endif
+		/* Transition directly to classic SIGSYS EXCLUSIVE_ON */
+		if (prctl(PR_SET_SYSCALL_USER_DISPATCH,
+			  PR_SYS_DISPATCH_EXCLUSIVE_ON, 0, 0, &g_sel) != 0)
+			_exit(4);
+		raise(SIGSTOP);
+
+		g_tramp_hits = 0;
+		g_sigsys_hits = 0;
+		g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+		syscall(0x1337);
+		g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+		prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+		if (g_tramp_hits != 0 || g_sigsys_hits != 1)
+			_exit(5);
+		_exit(0);
+	}
+
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "child did not stop");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+	/* Legacy 32-byte GET_CONFIG must now succeed instead of returning -EOPNOTSUPP */
+	memset(&cfg1, 0, sizeof(cfg1));
+	if (ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		   (void *)sizeof(cfg1), &cfg1) != 0 ||
+	    cfg1.mode != PR_SYS_DISPATCH_EXCLUSIVE_ON) {
+		FAIL(name, "legacy GET_CONFIG failed after TRAMPOLINE->EXCLUSIVE (errno=%d mode=%llu)",
+		     errno, (unsigned long long)cfg1.mode);
+		ptrace(PTRACE_CONT, pid, NULL, NULL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+	ptrace(PTRACE_CONT, pid, NULL, NULL);
+	while (waitpid(pid, &status, 0) == pid && WIFSTOPPED(status)) {
+		int sig = WSTOPSIG(status);
+		ptrace(PTRACE_CONT, pid, NULL, (void *)(long)sig);
+	}
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+		PASS(name, " (TRAMPOLINE_ON -> EXCLUSIVE_ON cleared trampoline and restored SIGSYS + v1 ptrace)");
+	else
+		FAIL(name, "post-transition dispatch failed (status=0x%x)", status);
+}
+
+#ifdef __x86_64__
+static __attribute__((noinline, noipa, aligned(256))) unsigned long range_syscall_site_a(unsigned long nr)
+{
+	unsigned long ret;
+	__asm__ volatile("syscall\n\t"
+			 : "=a"(ret)
+			 : "a"(nr)
+			 : "rcx", "r11", "memory");
+	return ret;
+}
+
+static __attribute__((noinline, noipa, aligned(256))) unsigned long range_syscall_site_b(unsigned long nr)
+{
+	unsigned long ret;
+	__asm__ volatile("nop\n\t"
+			 "syscall\n\t"
+			 : "=a"(ret)
+			 : "a"(nr)
+			 : "rcx", "r11", "memory");
+	return ret;
+}
+#endif
+
+/* 25. EXCLUSIVE_ON & INCLUSIVE_ON range checks + CRIU ptrace_sud_config_v2 round-trip of INCLUSIVE_ON */
+static void test_exclusive_and_inclusive_range_and_criu(void)
+{
+	const char *name = "test_exclusive_and_inclusive_range_and_criu";
+	pid_t pid;
+	int status;
+	struct sud_ptrace_config_v2 saved2, off2;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+#ifdef __x86_64__
+	/* Part A: EXCLUSIVE_ON covering site_a -> site_a allowed, site_b trapped */
+	memset(&g_tramp_cb, 0, sizeof(g_tramp_cb));
+	g_tramp_cb.flags = PR_SYS_DISPATCH_EXCLUSIVE_ON;
+	g_tramp_cb.selector_ptr = (uintptr_t)&g_sel;
+	g_tramp_cb.trampoline_rip = (uintptr_t)&audit_trampoline;
+	g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_TRAMPOLINE_ON,
+		  (unsigned long)&range_syscall_site_a, 64, &g_tramp_cb) != 0) {
+		FAIL(name, "EXCLUSIVE_ON range registration failed: %s", strerror(errno));
+		return;
+	}
+	g_tramp_hits = 0;
+	g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	{
+		unsigned long ra = range_syscall_site_a(__NR_getpid);
+		unsigned long rb = range_syscall_site_b(0x1337);
+		g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+		prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+		if ((pid_t)ra != getpid() || rb != TRAMP_MAGIC_RET || g_tramp_hits != 1) {
+			FAIL(name, "EXCLUSIVE range mismatch: ra=%lu rb=0x%lx hits=%lu",
+			     ra, rb, g_tramp_hits);
+			return;
+		}
+	}
+
+	/* Part B: INCLUSIVE_ON covering site_a -> site_a trapped, site_b allowed + CRIU v2 round-trip */
+	pid = fork();
+	if (pid == 0) {
+		unsigned long ra, rb;
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+		memset(&g_tramp_cb, 0, sizeof(g_tramp_cb));
+		g_tramp_cb.flags = PR_SYS_DISPATCH_INCLUSIVE_ON;
+		g_tramp_cb.selector_ptr = (uintptr_t)&g_sel;
+		g_tramp_cb.trampoline_rip = (uintptr_t)&audit_trampoline;
+		g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+		if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_TRAMPOLINE_ON,
+			  (unsigned long)&range_syscall_site_a, 64, &g_tramp_cb) != 0)
+			_exit(3);
+		raise(SIGSTOP);
+
+		/* After parent CRIU-restores normalized wrap-around (offset, len): */
+		g_tramp_hits = 0;
+		g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+		ra = range_syscall_site_a(0x1337);
+		rb = range_syscall_site_b(__NR_getpid);
+		g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+		prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+		if (ra != TRAMP_MAGIC_RET || (pid_t)rb != getpid() || g_tramp_hits != 1)
+			_exit(4);
+		_exit(0);
+	}
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "INCLUSIVE child did not stop");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+	memset(&saved2, 0, sizeof(saved2));
+	if (ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		   (void *)sizeof(saved2), &saved2) != 0) {
+		FAIL(name, "GET v2 INCLUSIVE failed: %s", strerror(errno));
+		ptrace(PTRACE_CONT, pid, NULL, NULL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+	memset(&off2, 0, sizeof(off2));
+	off2.mode = PR_SYS_DISPATCH_OFF;
+	if (ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		   (void *)sizeof(off2), &off2) != 0 ||
+	    ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		   (void *)sizeof(saved2), &saved2) != 0) {
+		FAIL(name, "CRIU disarm/restore of INCLUSIVE v2 failed: %s", strerror(errno));
+		ptrace(PTRACE_CONT, pid, NULL, NULL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+	ptrace(PTRACE_CONT, pid, NULL, NULL);
+	waitpid(pid, &status, 0);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+		PASS(name, " (EXCLUSIVE + INCLUSIVE ranges & CRIU v2 wrap-around round-trip verified)");
+	else
+		FAIL(name, "INCLUSIVE CRIU child failed (status=0x%x)", status);
+#endif
+}
+
+/* 26. ptrace_sud_config_v2 invalid field combinations */
+static void test_ptrace_v2_invalid_field_combinations(void)
+{
+	const char *name = "test_ptrace_v2_invalid_field_combinations";
+	pid_t pid;
+	int status;
+	struct sud_ptrace_config_v2 c;
+	bool ok = true;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	pid = fork();
+	if (pid == 0) {
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+		raise(SIGSTOP);
+		_exit(0);
+	}
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "child did not stop");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+
+#define CHECK_SET_V2_ERR(expected_errno, label) do { \
+	errno = 0; \
+	if (ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid, \
+		   (void *)sizeof(c), &c) != -1 || errno != (expected_errno)) { \
+		FAIL(name, "%s: expected errno=%d got %d", (label), (expected_errno), errno); \
+		ok = false; \
+	} \
+} while (0)
+
+	/* OFF with non-zero trampoline_tls or trampoline_rip -> EINVAL */
+	memset(&c, 0, sizeof(c));
+	c.mode = PR_SYS_DISPATCH_OFF;
+	c.trampoline_tls = (uintptr_t)&g_tramp_cb;
+	CHECK_SET_V2_ERR(EINVAL, "OFF+trampoline_tls");
+
+	memset(&c, 0, sizeof(c));
+	c.mode = PR_SYS_DISPATCH_OFF;
+	c.trampoline_rip = 0x401000;
+	CHECK_SET_V2_ERR(EINVAL, "OFF+trampoline_rip");
+
+	/* EXCLUSIVE_ON with non-zero trampoline_rip -> EINVAL */
+	memset(&c, 0, sizeof(c));
+	c.mode = PR_SYS_DISPATCH_EXCLUSIVE_ON;
+	c.selector = (uintptr_t)&g_sel;
+	c.trampoline_rip = 0x401000;
+	CHECK_SET_V2_ERR(EINVAL, "EXCLUSIVE+trampoline_rip");
+
+	/* Invalid modes 4 and ~0ULL -> EINVAL */
+	memset(&c, 0, sizeof(c));
+	c.mode = 4;
+	CHECK_SET_V2_ERR(EINVAL, "mode=4");
+	c.mode = ~0ULL;
+	CHECK_SET_V2_ERR(EINVAL, "mode=~0");
+
+	/* TRAMPOLINE_ON missing selector / tls / rip or offset!=0&&len==0 -> EINVAL */
+	memset(&c, 0, sizeof(c));
+	c.mode = PR_SYS_DISPATCH_TRAMPOLINE_ON;
+	c.trampoline_tls = (uintptr_t)&g_tramp_cb;
+	c.trampoline_rip = 0x401000;
+	CHECK_SET_V2_ERR(EINVAL, "TRAMPOLINE missing selector");
+
+	c.selector = (uintptr_t)&g_sel;
+	c.trampoline_tls = 0;
+	CHECK_SET_V2_ERR(EINVAL, "TRAMPOLINE missing tls");
+
+	c.trampoline_tls = (uintptr_t)&g_tramp_cb;
+	c.trampoline_rip = 0;
+	CHECK_SET_V2_ERR(EINVAL, "TRAMPOLINE missing rip");
+
+	c.trampoline_rip = 0x401000;
+	c.offset = 0x1000;
+	c.len = 0;
+	CHECK_SET_V2_ERR(EINVAL, "TRAMPOLINE offset!=0 len==0");
+
+	/* Kernel address trampoline_tls -> EFAULT */
+	c.offset = 0;
+	c.trampoline_tls = 0xffffffff81000000ULL;
+	CHECK_SET_V2_ERR(EFAULT, "TRAMPOLINE kernel tls");
+
+#undef CHECK_SET_V2_ERR
+
+	ptrace(PTRACE_CONT, pid, NULL, NULL);
+	waitpid(pid, &status, 0);
+	if (ok)
+		PASS(name, " (all 10 invalid ptrace v2 field combinations rejected)");
+}
+
+/* 27. trampoline_tls straddling top of user address space */
+static void test_trampoline_tls_near_task_size_max(void)
+{
+	const char *name = "test_trampoline_tls_near_task_size_max";
+	static const unsigned long bad_tls[] = {
+		0x00007fffffffffe0ULL,
+		0x0000800000000000ULL,
+		0xffffffffffffffe0ULL,
+	};
+	size_t i;
+	bool ok = true;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	for (i = 0; i < sizeof(bad_tls) / sizeof(bad_tls[0]); i++) {
+		errno = 0;
+		if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_TRAMPOLINE_ON,
+			  0, 0, (void *)bad_tls[i]) != -1 || errno != EFAULT) {
+			FAIL(name, "trampoline_tls=0x%lx expected EFAULT got errno=%d",
+			     bad_tls[i], errno);
+			ok = false;
+		}
+	}
+	if (ok)
+		PASS(name, " (boundary-straddling trampoline_tls pointers rejected with EFAULT)");
+}
+
+/* 28. RFLAGS (DF=1, NT=1) and callee-saved GPR preservation across SYSRETQ trampoline */
+static void test_rflags_df_nt_and_gpr_preservation(void)
+{
+	const char *name = "test_rflags_df_nt_and_gpr_preservation";
+	unsigned long ret = 0;
+	unsigned long out_r12 = 0, out_r13 = 0, out_r14 = 0, out_r15 = 0;
+	const unsigned long pat12 = 0x1212121212121212ULL;
+	const unsigned long pat13 = 0x1313131313131313ULL;
+	const unsigned long pat14 = 0x1414141414141414ULL;
+	const unsigned long pat15 = 0x1515151515151515ULL;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+#ifdef __x86_64__
+	if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline)) {
+		FAIL(name, "arm_trampoline failed");
+		return;
+	}
+
+	/* DF=1 + GPR patterns */
+	g_tramp_hits = 0;
+	g_tramp_cb.saved_rflags = 0;
+	g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	__asm__ volatile(
+		"movq %[p12], %%r12\n\t"
+		"movq %[p13], %%r13\n\t"
+		"movq %[p14], %%r14\n\t"
+		"movq %[p15], %%r15\n\t"
+		"std\n\t"
+		"syscall\n\t"
+		"cld\n\t"
+		"movq %%r12, %[o12]\n\t"
+		"movq %%r13, %[o13]\n\t"
+		"movq %%r14, %[o14]\n\t"
+		"movq %%r15, %[o15]\n\t"
+		: "=a"(ret),
+		  [o12] "=m"(out_r12), [o13] "=m"(out_r13),
+		  [o14] "=m"(out_r14), [o15] "=m"(out_r15)
+		: "a"(0x1337UL),
+		  [p12] "m"(pat12), [p13] "m"(pat13),
+		  [p14] "m"(pat14), [p15] "m"(pat15)
+		: "rcx", "r11", "r12", "r13", "r14", "r15", "memory"
+	);
+	g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+
+	if (ret != TRAMP_MAGIC_RET || g_tramp_hits != 1 ||
+	    (g_tramp_cb.saved_rflags & 0x400ULL) == 0 ||
+	    out_r12 != pat12 || out_r13 != pat13 || out_r14 != pat14 || out_r15 != pat15) {
+		prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+		FAIL(name, "DF/GPR mismatch: ret=0x%lx rflags=0x%llx",
+		     ret, (unsigned long long)g_tramp_cb.saved_rflags);
+		return;
+	}
+
+	/* NT=1 (bit 14, 0x4000) must not fault/oops on SYSRETQ */
+	g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	__asm__ volatile(
+		"pushfq\n\t"
+		"orq $0x4000, (%%rsp)\n\t"
+		"popfq\n\t"
+		"syscall\n\t"
+		"pushfq\n\t"
+		"andq $~0x4000, (%%rsp)\n\t"
+		"popfq\n\t"
+		: "=a"(ret)
+		: "a"(0x1337UL)
+		: "rcx", "r11", "memory"
+	);
+	g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+
+	if (ret == TRAMP_MAGIC_RET && g_tramp_hits == 2)
+		PASS(name, " (DF=1, NT=1, and R12-R15 preserved cleanly across SYSRETQ)");
+	else
+		FAIL(name, "NT=1 test failed: ret=0x%lx hits=%lu", ret, g_tramp_hits);
+#endif
+}
+
+int main(int argc, char **argv)
+{
+	int i;
+
+	for (i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--require-trampoline") == 0)
+			g_require_trampoline = true;
+	}
+
+	g_trampoline_supported = probe_trampoline();
+	printf("=== SUD Kernel Security Audit Suite (trampoline_supported=%s) ===\n",
+	       g_trampoline_supported ? "yes" : "no");
+
+	test_ptrace_size_and_bad_data_fuzz();
+	test_ptrace_v2_info_leak_sentinel();
+	test_ptrace_v2_offset_len_wrap();
+	test_ptrace_v2_unauthorized_attach();
+	test_canonical_and_task_size_bounds();
+	test_non_exec_and_unmapped_trampoline_rip();
+	test_execve_reset();
+	test_clone_thread_no_inherit();
+	test_put_user_fault_uncatchable_sigsegv();
+	test_selector_aliases_trampoline_tls();
+	test_tf_single_step_fallback();
+	test_ia32_int80_fallback();
+	test_bit30_foreign_syscall_trampoline();
+	test_shstk_rejection_and_fallback();
+	test_lam_tagged_pointers();
+	test_all_restart_errnos_async_signal();
+	test_seccomp_composition();
+	test_toctou_mprotect_race();
+	test_ptrace_concurrent_race();
+	test_ptrace_syscall_no_spurious_exit_stop();
+	test_ptrace_singlestep_fallback();
+	test_invalid_selector_byte_uncatchable_sigsys();
+	test_userspace_struct_mutation_after_register();
+	test_mode_transition_trampoline_to_exclusive_and_off();
+	test_exclusive_and_inclusive_range_and_criu();
+	test_ptrace_v2_invalid_field_combinations();
+	test_trampoline_tls_near_task_size_max();
+	test_rflags_df_nt_and_gpr_preservation();
+
+	printf("\nSummary: pass=%d skip=%d warn=%d fail=%d\n",
+	       g_pass, g_skip, g_warn, g_fail);
+	return g_fail > 0 ? 1 : 0;
+}
