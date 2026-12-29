@@ -1,116 +1,146 @@
-# libsud-fastret
+# libsud-fastret — Open Linux SUD Acceleration & Integrity Reference Stack
 
-Zero-`rt_sigreturn` user-space fast-return hook for Linux Syscall User Dispatch (SUD) in Wine 11.5+ and Proton.
+An open-source, clean-room Linux x86-64 systems engineering reference stack advancing two complementary pillars of native-class Windows compatibility under Wine and Proton:
 
-Loaded externally via `LD_PRELOAD`, keeping custom optimization logic completely decoupled from upstream Wine's `ntdll.so` source tree.
+1. **Low-Latency Syscall User Dispatch (SUD):** An upstream-targeted Linux kernel RFC v5 patch series (`PR_SYS_DISPATCH_TRAMPOLINE_ON`) paired with a decoupled, zero-`rt_sigreturn` user-space runtime (`libsud_fastret.so`) that cuts direct Win64 `syscall` overhead by up to **21.8×** in live QEMU E2E testing without modifying Wine's `ntdll.so` source tree.
+2. **Interoperable Process Protection & Host Attestation:** An open-source reference integration built directly on Epic Games' upstream [`EpicGames/eac-ebpf`](https://github.com/EpicGames/eac-ebpf) (`v0.1.0` / `4cceae9`) BPF LSM kernel ABI, accompanied by a `systemd`-socket-activated daemon (`sud-attestd`), a cross-distro host posture validator (`sud-attest-check`), and signed-manifest `DT_NEEDED` packaging tooling.
 
-## Architecture
+> **Non-Bypass & Cross-Vendor Alignment Policy**
+> This project is **not** an anti-cheat bypass, stealth injector, or tampering utility. Its goal is to provide auditable, vendor-neutral Linux kernel primitives and open reference tooling that **Linux kernel maintainers (LKML)**, **Valve / Collabora / Wine**, **Linux distributions**, and **anti-cheat vendors (Epic Games / EAC, BattlEye, EA, Riot, etc.)** can inspect, benchmark, and collaborate around—reusing upstream kernel interfaces (SUD, BPF LSM, Lockdown, TPM 2.0) rather than out-of-tree kernel modules or fragmented proprietary hooks.
 
-1. **`prctl`, `syscall`, `sigaction`, and `__sigaction` Interposition (`src/sud_fastret.c`):**
-   - Captures Wine's per-thread SUD selector pointer into an `initial-exec` TLS slot (avoiding `__tls_get_addr@plt` in the hot path) for **both** `PR_SYS_DISPATCH_EXCLUSIVE_ON` (`1`) and `PR_SYS_DISPATCH_INCLUSIVE_ON` (`2`), whether registered via `prctl()` or `syscall(SYS_prctl, ...)`.
-   - Exports both `sigaction` and glibc's strong alias `__sigaction` (delegating to spinlock-protected `sigaction_impl`) with transparent `oldact`/query handling and `SIG_DFL`/`SIG_IGN` passthrough.
-   - Injects `SA_SIGINFO | SA_NODEFER` with an empty kernel `sa_mask` so skipping `rt_sigreturn` never leaks blocked signals onto the calling thread. Caller-requested `sa_mask` signals are restored on the fallback path via `sigprocmask(SIG_BLOCK, ...)`.
-2. **Dynamic PE `ntdll.dll` SSN Auto-Discovery (`src/pe_ssn.c`, `src/pe_ssn.h`):**
-   - Lock-free, async-signal-safe lazy initializer scans `/proc/self/maps` on the first SUD trap for Wine's mapped 64-bit `ntdll.dll` PE image, parses its `IMAGE_EXPORT_DIRECTORY`, and extracts live syscall numbers (`mov r10, rcx; mov eax, <imm32>`) for all accelerated `Nt*` exports.
-   - Automatically falls back to Windows 10/11 defaults when `ntdll.dll` is not mapped (such as standalone Linux tests).
-3. **Direct Hot-Path `Nt*` Emulation & Fault-Safe User Memory Access:**
-   - Zero-overhead kernel `__ex_table`-style `SIGSEGV` fixup table (`sud_safe_read_u64` / `sud_safe_write_u64` / `sud_safe_write_u32` + chained `fast_sigsegv_handler`) cleanly returns `0xC0000005` (`STATUS_ACCESS_VIOLATION`) on `NULL`, unmapped (`0xdeadbeef`), `PROT_NONE`, or read-only user pointers instead of crashing.
-   - Accelerated Windows x64 direct syscalls (all others fall back cleanly to Wine's original `sigsys_handler`):
-     - `NtQueryPerformanceCounter` (default `0x0031`) via vDSO `CLOCK_MONOTONIC` (10 MHz / 100 ns ticks).
-     - `NtDelayExecution` (default `0x0034`) for non-alertable bounded relative delays (with `EINTR` retry; falls back on alertable, absolute, or `INT64_MIN` / huge negative intervals).
-     - `NtYieldExecution` (default `0x0046`) via `sched_yield()`.
-     - `NtQuerySystemTime` (default `0x005a`) computing Windows FILETIME (100 ns ticks since 1601-01-01) via vDSO `CLOCK_REALTIME`.
-     - `NtQueryInformationProcess` (default `0x0019`) for `NtCurrentProcess()` (`-1`) anti-debug hot classes: `ProcessDebugPort` (`7`), `ProcessDebugObjectHandle` (`0x1e` → `STATUS_PORT_NOT_SET`), and `ProcessDebugFlags` (`0x1f` → `1`).
-   - Safety guards fall back cleanly on non-SUD `SIGSYS` (`SI_USER` / null `siginfo`), `rsp & 0xFFF < 16` guard-page boundaries, single-step `TF` (`0x100`), non-64-bit `CS` (WoW64), and auto-disable fast-return if Intel CET Shadow Stack (`ARCH_SHSTK_SHSTK`) is enabled.
-4. **Zero-Copy `mcontext_t` + `xrstor64` + Bare-Metal `SYSRETQ` Exit Trampoline (`src/trampoline_x86_64.S`):**
-   - Entire shared library compiled with `-mgeneral-regs-only` (0 SIMD/AVX instructions emitted by GCC).
-   - Because Linux's `SIGSYS` delivery calls `fpu__clear_user_states()` before entering user space, the Stage 1 exit trampoline runs a single `xrstor64` (with `fxrstor64` fallback) straight from `mcontext_t.fpregs` to restore `x87`, `MXCSR`, `XMM0`–`XMM15`, `YMM0`–`YMM15`, and `ZMM0`–`ZMM31` with zero `memcpy`.
-   - Loads GPRs directly from `mcontext_t.gregs[]` (offsets verified via `_Static_assert`), stages saved `RFLAGS` and return `RIP` on the target Windows stack (no Win64 red zone), flips `*selector = SYSCALL_DISPATCH_FILTER_BLOCK`, scrubs `RCX = return_RIP` and `R11 = saved_RFLAGS` (exact bare-metal AMD64 `SYSRETQ` hygiene with zero hook pointer leakage), and `ret`s directly to PE code with zero `rt_sigreturn` syscall.
-5. **Stage 2 User-Space Kernel-Arrival Trampoline (`__wine_sud_kernel_trampoline` / `__sud_kernel_trampoline`, `src/sud_trampoline_abi.h`):**
-   - Implements the Stage 2 `PR_SYS_DISPATCH_TRAMPOLINE_ON` (`3`) arrival stub directly inside `libsud_fastret.so` (zero changes to Wine's `ntdll.so`).
-   - On arrival via kernel `SYSRETQ` (zero `SIGSYS`, zero `xsave`, zero `fpu__clear_user_states()`), `XMM0`–`XMM15` / `YMM0`–`YMM15` / `ZMM0`–`ZMM31` / `MXCSR` remain live in hardware; `-mgeneral-regs-only` `sud_stage2_dispatch` services hot `Nt*` syscalls directly, restores `RFLAGS`, flips `*selector = BLOCK`, scrubs `RCX = saved_rip` and `R11 = saved_rflags`, and `ret`s straight back to PE code.
-   - Cold/unhandled syscalls synthesize a minimal `ucontext_t` (`fpregs = NULL`) and delegate transparently to Wine's registered `sigsys_handler`.
-   - Enabled via `SUD_FASTRET_STAGE2=1`; transparently falls back to Stage 1 `SIGSYS` fast-return on stock kernels returning `-EINVAL`.
+---
 
-## Build, Test, and Verify (Linux 5.11+ x86_64)
+## Cross-Vendor Architecture & Responsibility Boundaries
+
+To align with upstream Linux, Wine clean-room policies, and vendor threat models, the stack keeps each trust boundary strictly separated:
+
+| Layer | Component in This Repo | Long-Term Upstream / Ecosystem Owner | Trust & Coupling Boundary |
+| :--- | :--- | :--- | :--- |
+| **1. Kernel Primitive** | [`kernel/0001..0003`](kernel/) (`PR_SYS_DISPATCH_TRAMPOLINE_ON`, RFC v5) | Upstream Linux (`kernel/entry/`, `arch/x86/entry/`) | Completely **anti-cheat-agnostic** general-purpose x86-64 SUD performance primitive (benefits Wine/Proton, emulators, sandboxes, binary translators). |
+| **2. SUD Runtime** | `libsud_fastret.so` ([`src/`](src/)) | Evaluation runtime today; clean-room ABI reference for Wine / Proton `ntdll` | Built with `-mgeneral-regs-only` (`0` SIMD instructions, `0` `__tls_get_addr` hot-path calls, `0` `libbpf`/`libtss2` links). Keeps zero vendor code inside Wine. |
+| **3. Kernel Process Protection** | [`third_party/eac-ebpf/`](third_party/eac-ebpf/) (verbatim `v0.1.0` submodule) | Upstream [`EpicGames/eac-ebpf`](https://github.com/EpicGames/eac-ebpf) (`GPL-2.0-only` BPF / `MIT` `ProcessProtectionEvents.h`) | Reuses Epic's exact BPF LSM hooks (`ptrace_access_check`, `ptrace_traceme`, `bpf_map`, `file_open`, `bprm_check_security`, `mmap_file`) and ring-buffer ABI verbatim. |
+| **4. Host Attestation Service** | [`daemon/attestd.c`](daemon/attestd.c), [`daemon/sud-attestd.{service,socket}`](daemon/) | Distro-packaged / vendor-integrated `systemd` service | Runs strictly **out-of-process** with `CAP_BPF` / TPM2 access; attaches/detaches `eac-ebpf` via `SO_PEERCRED` + `pidfd` so privileged libs never enter the game process. |
+| **5. Host Readiness CLI** | [`tools/sud-attest-check.c`](tools/sud-attest-check.c) | Distros (Fedora, Silverblue/Bazzite, SteamOS, Ubuntu, CachyOS) & users | Zero-dependency diagnostic (`--json` + distro-specific remediation for `grubby`, `rpm-ostree kargs`, `update-grub`, `sdboot-manage`). |
+| **6. Verified Packaging** | [`scripts/patch_proton_dt_needed.sh`](scripts/patch_proton_dt_needed.sh), `build/libsud_fastret.manifest` | Steam Runtime / Proton / Distro build pipelines | Demonstrates zero-`LD_PRELOAD` loading via `DT_NEEDED` + SHA-256 manifests as a prototyping bridge toward vendor-signed native packaging. |
+
+---
+
+## Technical Components
+
+### 1. Stage 2 Linux Kernel RFC v5 Patch Series (`PR_SYS_DISPATCH_TRAMPOLINE_ON`)
+
+An upstream-style 3-patch RFC v5 series for Linux 6.x/7.x x86-64 is maintained under [`kernel/`](kernel/) and verified end-to-end in live QEMU by [`tests/verify_kernel_e2e.sh`](tests/verify_kernel_e2e.sh) (`make verify-kernel`):
+
+1. [`kernel/0001-entry-sud-add-PR_SYS_DISPATCH_TRAMPOLINE_ON-core-plu.patch`](kernel/0001-entry-sud-add-PR_SYS_DISPATCH_TRAMPOLINE_ON-core-plu.patch) — UAPI (`PR_SYS_DISPATCH_TRAMPOLINE_ON = 3`, 48-byte `struct syscall_user_dispatch_trampoline` supporting `EXCLUSIVE`/`INCLUSIVE` modes, plus extensible 48-byte `struct ptrace_sud_config_v2` for CRIU checkpoint/restore while preserving legacy 32-byte `struct ptrace_sud_config`), generic SUD plumbing with `__weak` arch defaults (`-EOPNOTSUPP` on unsupported architectures), and full `clear_syscall_work_syscall_user_dispatch()` cleanup across `fork()`/`clone()` and `execve()`. (`checkpatch.pl --strict`: 0 errors, 0 warnings, 0 checks)
+2. [`kernel/0002-x86-entry-implement-SUD-SYSRETQ-trampoline-dispatch.patch`](kernel/0002-x86-entry-implement-SUD-SYSRETQ-trampoline-dispatch.patch) — Out-of-line x86-64 `SYSRETQ` trampoline implementation in `arch/x86/entry/sud.c` (zero header additions to `asm/syscall.h`), enforcing task-aware Intel CET User Shadow Stack (`ARCH_SHSTK_SHSTK` / `shstk_is_enabled()`) rejection/fallback, runtime 4-level/LA57 `TASK_SIZE_MAX` + `__VIRTUAL_MASK` canonical checks, `regs->cs`/`regs->ss` + `TF`/`RF` + `!in_ia32_syscall()` fallback (ABI-agnostic—never misclassifies foreign bit-30 syscall IDs as x32), LAM `untagged_addr()` on both `selector` and `trampoline_tls`, and `syscall_set_nr(current, regs, -1)` after `syscall_rollback()` so pending async signals cannot trigger `-ERESTARTSYS` `RIP -= 2` corruption on `trampoline_rip`.
+3. [`kernel/0003-selftests-sud-docs-add-PR_SYS_DISPATCH_TRAMPOLINE_ON.patch`](kernel/0003-selftests-sud-docs-add-PR_SYS_DISPATCH_TRAMPOLINE_ON.patch) — Six new kselftests in `tools/testing/selftests/syscall_user_dispatch/sud_test.c` (`trampoline_bad_param`, `trampoline_ptrace_config`, `trampoline_fork_reset`, `trampoline_execve_reset`, x86-64 `trampoline_dispatch_and_return` with live `XMM0` preservation, and `trampoline_async_signal_no_restart` firing `SA_RESTART` `SIGALRM` under `RAX = -512`) plus `Documentation/admin-guide/syscall-user-dispatch.rst`. (`checkpatch.pl --strict`: 0 errors, 0 warnings, 0 checks)
+
+### 2. Clean-Room SUD Fast-Return Runtime (`libsud_fastret.so`)
+
+Designed as a standalone evaluation runtime (usable via `DT_NEEDED` or `LD_PRELOAD` without patching Wine's `ntdll.so`):
+
+- **Signal & Dispatch Interposition ([`src/sud_fastret.c`](src/sud_fastret.c)):** Captures Wine's per-thread SUD selector pointer into an `initial-exec` TLS slot (zero `__tls_get_addr@plt` in hot paths) for both `PR_SYS_DISPATCH_EXCLUSIVE_ON` (`1`) and `PR_SYS_DISPATCH_INCLUSIVE_ON` (`2`) via `prctl()` and `syscall(SYS_prctl, ...)`. Exports `sigaction` and glibc's strong alias `__sigaction` behind a spinlock-guarded `sigaction_impl` with transparent `oldact` queries, `SIG_DFL`/`SIG_IGN` passthrough, and caller `sa_mask` restoration on fallback.
+- **Dynamic PE64 `ntdll.dll` SSN Auto-Discovery ([`src/pe_ssn.c`](src/pe_ssn.c), [`src/pe_ssn.h`](src/pe_ssn.h)):** Lock-free, async-signal-safe lazy scanner parses Wine's mapped 64-bit `ntdll.dll` `IMAGE_EXPORT_DIRECTORY` from `/proc/self/maps` to resolve live syscall numbers (`mov r10, rcx; mov eax, <imm32>`), falling back to Win10/11 defaults in standalone Linux test harnesses.
+- **Fault-Safe Hot-Path Dispatch (`__ex_table`-style `SIGSEGV` fixups):** Safely validates user pointers (`safe_read_u64` / `safe_write_u64` / `safe_write_u32`) returning `0xC0000005` (`STATUS_ACCESS_VIOLATION`) on `NULL`, unmapped, `PROT_NONE`, or read-only buffers without crashing. Currently accelerates:
+  - `NtQueryPerformanceCounter` (default `0x0031`) via vDSO `CLOCK_MONOTONIC` (10 MHz / 100 ns ticks).
+  - `NtDelayExecution` (default `0x0034`) for non-alertable bounded relative delays (with `EINTR` retry; falls back on alertable, absolute, or `INT64_MIN` / unbounded intervals).
+  - `NtYieldExecution` (default `0x0046`) via `sched_yield()`.
+  - `NtQuerySystemTime` (default `0x005a`) computing Windows FILETIME (100 ns ticks since 1601-01-01) via vDSO `CLOCK_REALTIME`.
+  - `NtQueryInformationProcess` (default `0x0019`, prototype stub for `NtCurrentProcess()` classes `7`/`0x1e`/`0x1f` — see [Cross-Vendor Adoption Roadmap](#path-to-cross-vendor-production-adoption) regarding strict anti-cheat observability).
+  - All unhandled/cold syscalls, non-SUD `SIGSYS`, `rsp & 0xFFF < 16` guard-page boundaries, single-step `TF` (`0x100`), non-64-bit `CS` (WoW64), and Intel CET Shadow Stack threads delegate cleanly to Wine's original `sigsys_handler`.
+- **Zero-Copy `mcontext_t` + `xrstor64` + Exact AMD64 `SYSRETQ` ABI Fidelity ([`src/trampoline_x86_64.S`](src/trampoline_x86_64.S)):**
+  - Compiled with `-mgeneral-regs-only` (`0` `%xmm/%ymm/%zmm` instructions across the shared library), Full RELRO (`-Wl,-z,relro,-z,now`), NX stack, and `0` TEXTREL.
+  - **Stage 1 (`SIGSYS` fast-return):** Restores full FPU/AVX/AVX-512 state via `xrstor64` (`fxrstor64` fallback) directly from `mcontext_t.fpregs`, loads GPRs directly from `mcontext_t.gregs[]`, flips `*selector = SYSCALL_DISPATCH_FILTER_BLOCK`, sets `RCX = return_RIP` and `R11 = saved_RFLAGS` to match hardware `SYSRETQ` ABI semantics exactly, and `ret`s without invoking `rt_sigreturn`.
+  - **Stage 2 (`PR_SYS_DISPATCH_TRAMPOLINE_ON` arrival):** `__wine_sud_kernel_trampoline` / `__sud_kernel_trampoline` handles direct kernel `SYSRETQ` arrival with zero `SIGSYS` delivery and zero `xsave`/`xrstor` on the hot path; cold syscalls save live FPU/SIMD state via `xsave64`/`fxsave64` before delegating to Wine's `sigsys_handler`.
+
+### 3. `EpicGames/eac-ebpf` Integration, `sud-attestd`, `sud-attest-check` & `DT_NEEDED`
+
+- **Verbatim Upstream Submodule (`third_party/eac-ebpf/`, pinned to `v0.1.0` / `4cceae9`):** Built directly via Epic's `Kernel/Makefile` against kernel BTF (`make bpf`), preserving Epic's `GPL-2.0-only` license for `Kernel/*.bpf.c` and the `MIT` option for `Kernel/ProcessProtectionEvents.h`.
+- **Open-Source `systemd` Reference Daemon ([`daemon/attestd.c`](daemon/attestd.c), [`daemon/sud-attestd.service`](daemon/sud-attestd.service), [`daemon/sud-attestd.socket`](daemon/sud-attestd.socket)):** Socket-activated on `/run/sud-attestd/attest.sock`, authenticates peers via `SO_PEERCRED`, attaches Epic's `ProcessProtection` BPF LSM programs, populates `ProtectedTgids` and `ProtectedMapIds`, drains `ProcessProtectionEvents.h` ring buffers (`DenialEvents`, `MappedFileEvents`, `ExecEvents`), reads TPM 2.0 PCRs + TCG binary event log (with graceful fallback in non-TPM VMs), and detaches/unloads all eBPF links immediately via `pidfd` on target exit.
+- **Cross-Distro Host Posture CLI ([`tools/sud-attest-check.c`](tools/sud-attest-check.c), [`include/sud_posture.h`](include/sud_posture.h)):** Evaluates all 8 Linux gaming host integrity requirements (`--json`, `--strict`, and human output) with distro-aware remediation (`grubby` on Fedora Workstation, `rpm-ostree kargs` on Fedora Atomic/Bazzite, `update-grub` on Ubuntu/Debian, `sdboot-manage` on CachyOS/Arch):
+  1. UEFI Secure Boot enabled (`/sys/firmware/efi/efivars/SecureBoot-*`) + enrolled CA keys (`db-*`).
+  2. TPM 2.0 device (`/dev/tpmrm0`, major version `2`) + TCG binary event log.
+  3. Kernel Lockdown (`/sys/kernel/security/lockdown` in `integrity` or `confidentiality`).
+  4. Active LSM stack (`/sys/kernel/security/lsm` containing `bpf` and `lockdown`).
+  5. Kernel module signature enforcement (`module.sig_enforce=Y`).
+  6. Disabled `kexec` (`kernel.kexec_load_disabled=1`).
+  7. Active IOMMU with DMA passthrough disabled (`iommu.passthrough=0`).
+  8. Stage 2 SUD kernel support (`PR_SYS_DISPATCH_TRAMPOLINE_ON`) vs. Stage 1 fallback.
+- **Zero-`LD_PRELOAD` Packaging Prototype ([`scripts/patch_proton_dt_needed.sh`](scripts/patch_proton_dt_needed.sh)):** Uses `patchelf --add-needed` / `--remove-needed` and emits SHA-256 runtime manifests (`build/libsud_fastret.manifest`) to test native `DT_NEEDED` loading without `LD_PRELOAD`.
+
+---
+
+## Path to Cross-Vendor Production Adoption
+
+This repository is an **end-to-end working prototype and interoperability reference**. Reaching full production sign-off from Linux kernel maintainers, Valve/Collabora, distros, and anti-cheat vendors requires four explicit upstream steps:
+
+1. **Upstream LKML Consumer for `PR_SYS_DISPATCH_TRAMPOLINE_ON`:** Mainline Linux requires an acknowledged upstream userspace consumer before merging permanent `prctl` UAPI. The kernel RFC v5 series is intentionally kept **100% anti-cheat-agnostic** so Wine/Proton maintainers (Valve/Collabora) or other SUD consumers can adopt the ~50-line trampoline glue directly in upstream `ntdll` once reviewed.
+2. **Hardware-Rooted Remote `TPM2_Quote` Verification:** `daemon/attestd.c` currently demonstrates `Esys_PCR_Read` + TCG event-log hashing as a local prototype. Production anti-cheat attestation requires hardware-signed `TPM2_Quote` (backed by a TPM Endorsement Key / Attestation Key certificate chain) verified against a server-issued nonce by the vendor's remote backend.
+3. **Vendor/Distro-Signed Native Runtime Packaging:** Anti-cheat threat models do not allow end-user binary patching (`LD_PRELOAD` or local `patchelf`) in production. The `DT_NEEDED` + SHA-256 manifest workflow here serves as a test harness for eventual distribution through signed Steam Runtime / Proton builds and `fs-verity`/IMA-measured executables audited via `eac-ebpf`'s `MappedFileEvents`.
+4. **Strict Anti-Cheat Observability:** Production runtimes must never obscure debugger state or skip Windows `ProcessInstrumentationCallback` hooks (`ValveSoftware/wine` `sigsys_handler`). Pure timing/scheduling syscalls (`NtQueryPerformanceCounter`, `NtQuerySystemTime`, `NtDelayExecution`, `NtYieldExecution`) preserve observability; prototype `NtQueryInformationProcess` debug-class shortcuts must be delegated to Wine/kernel truth for vendor-endorsed builds.
+
+---
+
+## Build, Test, and Verification (Linux 5.11+ x86_64)
 
 ```bash
-make all            # Build libsud_fastret.so, bench_sud, and test_correctness (-Wall -Wextra -Werror)
+make all            # Build libsud_fastret.so, bench_sud, correctness & security suites (-Wall -Wextra -Werror)
 make bpf            # Build EpicGames/eac-ebpf (v0.1.0 / 4cceae9) against kernel BTF
 make daemon         # Build open-source systemd attestation & eBPF loader daemon (build/sud-attestd)
 make tools          # Build cross-distro pre-flight CLI (build/sud-attest-check)
 make manifest       # Generate SHA-256 DT_NEEDED runtime manifest (build/libsud_fastret.manifest)
 make test           # Run 13-suite correctness tests (baseline + LD_PRELOAD fast-return)
+make test-security  # Run 11-suite userspace + 28-test kernel security audits
 make test-attest    # Run host attestation, DT_NEEDED (zero LD_PRELOAD), manifest, and IPC tests
-make verify         # Full host E2E verification (ELF/disasm audit, kill-switch, stats, strace rt_sigreturn == 0)
-make verify-kernel  # Patch checkpatch --strict, x86-64 + ARCH=i386 W=1 builds, live QEMU boot (sud_test + eac-ebpf + DT_NEEDED + Stage 2)
+make verify         # Full 7-stage host E2E verification (ELF/disasm/RELRO/SIMD audit, strace rt_sigreturn == 0, security)
+make verify-kernel  # Patch checkpatch --strict, x86-64 + ARCH=i386 W=1 builds, live QEMU boot (sud_test + security + eac-ebpf + DT_NEEDED + Stage 2)
 make bench          # Run 500,000-call NtQueryPerformanceCounter benchmark
 ```
 
-### Runtime Verification Highlights
+`Makefile` and `tests/verify_kernel_e2e.sh` automatically use `ccache`, `ld.lld`, and `CONFIG_KERNEL_LZ4=y` when available for rapid incremental iteration (~35s full live QEMU E2E loop once `bzImage` is built).
 
-- **Disassembly audit:** `0` `%xmm/%ymm/%zmm` instructions across all of `libsud_fastret.so`, `0` `libbpf`/`libtss2` links in `libsud_fastret.so`, and `0` `__tls_get_addr` calls in `fast_sigsys_handler`, `sud_fast_return_trampoline`, and `__sud_kernel_trampoline`.
-- **13-test correctness suite (`tests/test_correctness.c` + `tests/probe_x86_64.S`):**
-  1. `sigaction` / `__sigaction` interposition, transparent `oldact`/query, `SIG_DFL` reset, and zero signal-mask leak.
-  2. 10,000 fast-returned traps preserving GPRs, `RSP`, `RFLAGS` (including `DF`), `MXCSR`, and `XMM0`–`XMM15`.
-  3. Multi-syscall semantics (`0x0031`, `0x0034`, `0x0046`), `INT64_MIN` overflow-guard fallback, and 100× interleaved `0x0199` fallback persistence.
-  4. `SA_ONSTACK` + `PROT_NONE` guard-page boundary fallback.
-  5. 4-thread concurrent TLS selector isolation.
-  6. 1,000 full 256-bit AVX `YMM0`–`YMM15` (upper+lower lanes) + custom `MXCSR` traps.
-  7. Non-SUD `SIGSYS` (`SI_USER`) passthrough.
-  8. Bare-metal `SYSRETQ` register hygiene (`RCX == return_RIP`, `R11 == saved_RFLAGS`).
-  9. Fault-safe `PROT_NONE` / `0xdeadbeef` / `PROT_READ` pointer handling (`0xC0000005`, 0 `SIGSEGV` crashes).
-  10. `PR_SYS_DISPATCH_INCLUSIVE_ON` (`2`) selector capture via both `prctl()` and `syscall(SYS_prctl, ...)`.
-  11. `NtQuerySystemTime` (`0x005a`) FILETIME + `NtQueryInformationProcess` (`0x0019` classes `7`, `0x1e`, `0x1f`, length mismatch, and fallback).
-  12. Synthetic minimal 64-bit PE `ntdll.dll` export scanning overriding shifted SSNs (`0x0131`, `0x0134`, `0x0146`, `0x015a`, `0x0119`).
-  13. Stage 2 `__wine_sud_kernel_trampoline` simulated `SYSRETQ` arrival (10,000 GPR/`XMM0`–`XMM15`/`DF`/`MXCSR`/`RCX`/`R11` + 1,000 256-bit AVX `YMM0`–`YMM15` + cold `0x0199` fallback with `xsave64`/`fxsave64` preservation + `SUD_FASTRET_STAGE2=1` stock-kernel fallback).
-- **Kernel `strace` check:** `rt_sigreturn` count drops from `1150` (baseline) to `0` (fast-return) across 1,150 fast-path traps (`1000` QPC + `50` Delay + `100` Yield).
+---
 
-## EpicGames/eac-ebpf Process Protection, Attestation Daemon & `DT_NEEDED` Packaging
+## Benchmark & Verification Results
 
-- **Vendored Submodule (`third_party/eac-ebpf/`, pinned to `v0.1.0` / `4cceae9`):** Preserves Epic Games' `GPL-2.0-only` license for `Kernel/*.bpf.c` and the `MIT` option for `Kernel/ProcessProtectionEvents.h`. Built directly via Epic's `Kernel/Makefile` against kernel BTF (`make bpf`).
-- **Open-Source `systemd` Attestation Daemon (`daemon/attestd.c`, `daemon/sud-attestd.{service,socket}`):** Compiled separately from `libsud_fastret.so` so `libbpf` and `tpm2-tss` never enter the game process. Supports `systemd` socket activation on `/run/sud-attestd/attest.sock`, attaches Epic's `ProcessProtection` BPF LSM hooks on registration, populates `ProtectedTgids` and `ProtectedMapIds`, drains `ProcessProtectionEvents.h` ring buffers (`DenialEvents`, `MappedFileEvents`, `ExecEvents`), computes nonced TPM 2.0 / TCG event log posture digests (with graceful fallback in non-TPM VMs), and detaches/unloads all eBPF links immediately via `pidfd` when the protected process exits.
-- **Cross-Distro Pre-Flight CLI (`tools/sud-attest-check.c`, `make tools`):** Zero-dependency CLI supporting human-readable and `--json` output across all 8 EAC Linux v2 host requirements (UEFI Secure Boot + `db`, TPM 2.0 + TCG event log, Kernel Lockdown, `bpf` + `lockdown` LSMs, `module.sig_enforce`, `kexec_load_disabled`, IOMMU `passthrough=0`, and Stage 2 SUD), with distro-specific remediation hints (`grubby` on Fedora Workstation, `rpm-ostree kargs` on Fedora Atomic/Bazzite, `update-grub` on Ubuntu/Debian, `sdboot-manage` on CachyOS/Arch).
-- **`DT_NEEDED` Runtime Packaging (`scripts/patch_proton_dt_needed.sh`, `make manifest`):** Uses `patchelf --add-needed libsud_fastret.so` (and `--remove-needed` to revert) plus SHA-256 manifest generation (`build/libsud_fastret.manifest`) so `libsud_fastret.so` loads natively without `LD_PRELOAD` or touching upstream Wine/Proton source code.
-
-## Benchmark (Linux 6.18.65 x86_64, 500,000 `NtQueryPerformanceCounter` calls)
+### Host Benchmark (Linux 6.18.65 x86_64, 500,000 `NtQueryPerformanceCounter` calls)
 
 | Mode | Total Time | Per Syscall | Saved vs Baseline | Speedup |
 | :--- | ---: | ---: | ---: | ---: |
 | Baseline (`SIGSYS` + `rt_sigreturn`) | 1593.32 ms | **3,186.6 ns/call** | — | 1.00× |
-| Stage 1 Fast-Return (`LD_PRELOAD`, zero `rt_sigreturn`) | 1068.74 ms | **2,137.5 ns/call** | **1,049.1 ns/call** (-32.9%) | **1.49×** |
+| Stage 1 Fast-Return (zero `rt_sigreturn`) | 1068.74 ms | **2,137.5 ns/call** | **1,049.1 ns/call** (-32.9%) | **1.49×** |
 | Stage 2 Trampoline (`__wine_sud_kernel_trampoline` user-space floor, zero `SIGSYS`/`xsave`) | 43.68 ms | **87.4 ns/call** | **3,099.2 ns/call** (-97.3%) | **36.5×** *(user-space floor)* |
-
-## Stage 2 Linux Kernel RFC v5 Patch Series (`PR_SYS_DISPATCH_TRAMPOLINE_ON`)
-
-An upstream-style 3-patch RFC v5 series for Linux 6.x/7.x x86-64 is included under [`kernel/`](kernel/) and verified end-to-end by [`tests/verify_kernel_e2e.sh`](tests/verify_kernel_e2e.sh) (`make verify-kernel`):
-
-1. [`kernel/0001-entry-sud-add-PR_SYS_DISPATCH_TRAMPOLINE_ON-core-plu.patch`](kernel/0001-entry-sud-add-PR_SYS_DISPATCH_TRAMPOLINE_ON-core-plu.patch) — UAPI (`PR_SYS_DISPATCH_TRAMPOLINE_ON = 3`, 48-byte `struct syscall_user_dispatch_trampoline` with `EXCLUSIVE`/`INCLUSIVE` `flags`, plus extensible 48-byte `struct ptrace_sud_config_v2` for CRIU checkpoint/restore keeping legacy 32-byte `struct ptrace_sud_config` unchanged), generic SUD plumbing with `__weak` arch defaults (`-EOPNOTSUPP` on unsupported arches), and full `clear_syscall_work_syscall_user_dispatch()` cleanup across both `fork()`/`clone()` and `execve()`. (`checkpatch.pl --strict`: 0 errors, 0 warnings, 0 checks)
-2. [`kernel/0002-x86-entry-implement-SUD-SYSRETQ-trampoline-dispatch.patch`](kernel/0002-x86-entry-implement-SUD-SYSRETQ-trampoline-dispatch.patch) — Out-of-line x86-64 `SYSRETQ` trampoline implementation in `arch/x86/entry/sud.c` (zero header additions to `asm/syscall.h`), enforcing task-aware Intel CET User Shadow Stack (`ARCH_SHSTK_SHSTK` / `shstk_is_enabled()`) rejection/fallback, runtime 4-level/LA57 `TASK_SIZE_MAX` + `__VIRTUAL_MASK` bounds, `regs->cs`/`regs->ss` + `TF`/`RF` + `!in_ia32_syscall()` fallback (ABI-agnostic—does not misclassify foreign bit-30 syscall IDs as x32), LAM `untagged_addr()` on both `selector` and `trampoline_tls`, and `syscall_set_nr(current, regs, -1)` after `syscall_rollback()` so pending async signals cannot trigger `-ERESTARTSYS` `RIP -= 2` corruption on `trampoline_rip`.
-3. [`kernel/0003-selftests-sud-docs-add-PR_SYS_DISPATCH_TRAMPOLINE_ON.patch`](kernel/0003-selftests-sud-docs-add-PR_SYS_DISPATCH_TRAMPOLINE_ON.patch) — Six new kselftests in `tools/testing/selftests/syscall_user_dispatch/sud_test.c` (`trampoline_bad_param`, `trampoline_ptrace_config`, `trampoline_fork_reset`, `trampoline_execve_reset`, x86-64 `trampoline_dispatch_and_return` with live `XMM0` preservation, and `trampoline_async_signal_no_restart` firing `SA_RESTART` `SIGALRM` under `RAX = -512`) plus `Documentation/admin-guide/syscall-user-dispatch.rst`. (`checkpatch.pl --strict`: 0 errors, 0 warnings, 0 checks)
 
 ### Live QEMU Patched-Kernel E2E Results (`make verify-kernel`)
 
-- **Compiler checks:** `x86_64` `W=1` (`kernel/entry/syscall_user_dispatch.o`, `arch/x86/entry/sud.o`, full `bzImage` with `CONFIG_SECCOMP_FILTER=y`, `CONFIG_DEBUG_INFO_BTF=y`, `CONFIG_BPF_LSM=y`, `CONFIG_SECURITY_LOCKDOWN_LSM=y`, `CONFIG_X86_USER_SHADOW_STACK=y`, `CONFIG_X86_5LEVEL=y`, `CONFIG_IA32_EMULATION=y`, `CONFIG_X86_X32_ABI=y`, `CONFIG_CHECKPOINT_RESTORE=y`) and `ARCH=i386` `W=1` (`kernel/entry/syscall_user_dispatch.o`) — **0 errors, 0 warnings**.
+- **Static & Binary Hardening Audits (`make verify` + `make test-attest`):** `0` `%xmm/%ymm/%zmm` instructions across `libsud_fastret.so`, `0` `libbpf`/`libtss2` dependencies in `libsud_fastret.so`, `0` `__tls_get_addr` calls in hot paths, NX stack, Full RELRO + `BIND_NOW`, `0` TEXTREL, and kernel-verified `strace` `rt_sigreturn` reduction **`1150 → 0`**.
+- **Compiler Checks:** `x86_64` `W=1` (`kernel/entry/syscall_user_dispatch.o`, `arch/x86/entry/sud.o`, full `bzImage` with `CONFIG_SECCOMP_FILTER=y`, `CONFIG_DEBUG_INFO_BTF=y`, `CONFIG_BPF_LSM=y`, `CONFIG_SECURITY_LOCKDOWN_LSM=y`, `CONFIG_X86_USER_SHADOW_STACK=y`, `CONFIG_X86_5LEVEL=y`, `CONFIG_IA32_EMULATION=y`, `CONFIG_X86_X32_ABI=y`, `CONFIG_CHECKPOINT_RESTORE=y`) and `ARCH=i386` `W=1` (`kernel/entry/syscall_user_dispatch.o`) — **0 errors, 0 warnings**.
 - **Upstream Linux kselftest `sud_test` (booted live on patched Linux 7.4.0+ with `lsm=lockdown,bpf lockdown=integrity`):** **`13 / 13` passed (`pass:13 fail:0 skip:0 error:0`)**.
 - **Kernel & Userspace Security Audits:** 28-test `test_kernel_security` (`warn=0 fail=0`) and both Stage 1 + live Stage 2 `test_userspace_security` audits (`fail=0`) passed inside QEMU.
 - **Live `EpicGames/eac-ebpf` + `sud-attestd` + `DT_NEEDED` (zero `LD_PRELOAD`):** `ProcessProtection.bpf.o` attached cleanly against live kernel BTF, protected both Stage 1 and Stage 2 `DT_NEEDED` targets (`1,150/1,150` fast-return / live Stage 2 `SYSRETQ` traps), blocked external `PTRACE_ATTACH` (`EPERM`) and `/proc/<pid>/mem` (`Permission denied`), emitted `DENIAL type=GAME` events through `ProcessProtectionEvents.h`, and detached/unloaded all eBPF links on process exit.
-- **`libsud_fastret.so` live Stage 2 Kernel `SYSRETQ` correctness (`SUD_FASTRET_STAGE2=1`):** **`132,428 / 132,428` live Stage 2 trampoline hits + `147` cold fallbacks** across all 12 live suites.
-- **Live QEMU TCG benchmark (20,000 QPC calls on patched Linux 7.4.0+):** Baseline `37,586.3 ns/call` (`751.73 ms`) → Stage 1 `31,736.3 ns/call` (`634.73 ms`) → **LIVE Stage 2 Kernel `SYSRETQ` `1,724.6 ns/call` (`34.49 ms`, `20,000/20,000` Stage 2 hits — 21.8× speedup / -95.4% latency)**.
+- **`libsud_fastret.so` Live Stage 2 Kernel `SYSRETQ` Correctness (`SUD_FASTRET_STAGE2=1`):** **`132,428 / 132,428` live Stage 2 trampoline hits + `147` cold fallbacks** across all 12 live suites.
+- **Live QEMU TCG Benchmark (20,000 QPC calls on patched Linux 7.4.0+):** Baseline `37,586.3 ns/call` (`751.73 ms`) → Stage 1 `31,736.3 ns/call` (`634.73 ms`) → **LIVE Stage 2 Kernel `SYSRETQ` `1,724.6 ns/call` (`34.49 ms`, `20,000/20,000` Stage 2 hits — 21.8× speedup / -95.4% latency)**.
 
-## Environment Variables
+---
 
-- `SUD_FASTRET_STATS=1` — Prints SSN source (`ntdll.dll PE exports` vs `Win10/11 defaults`), attestation daemon status, trapped Windows `Nt*` syscall hit counts, and Stage 1/2 fast-return vs fallback totals on process exit.
-- `SUD_FASTRET_ENABLE=0` — Runtime kill-switch that forces all `SIGSYS` traps through Wine's original handler.
-- `SUD_FASTRET_STAGE2=1` — Attempts `PR_SYS_DISPATCH_TRAMPOLINE_ON` (`3`) kernel upgrade targeting `__wine_sud_kernel_trampoline`, falling back transparently to Stage 1 `SIGSYS` fast-return on stock kernels.
-- `SUD_FASTRET_ATTEST=1` — Opt-in constructor IPC handshake to `sud-attestd` (via `SUD_ATTEST_SOCK`, default `/run/sud-attestd/attest.sock`) to register the process under `EpicGames/eac-ebpf` and record boot posture.
+## Environment Variables & Prototype Usage
 
-## Using with Steam / Proton
+- `SUD_FASTRET_STATS=1` — Prints SSN source (`ntdll.dll PE exports` vs `Win10/11 defaults`), attestation daemon status, trapped Windows `Nt*` syscall hit counts, and Stage 1/2 fast-return vs. fallback totals on process exit.
+- `SUD_FASTRET_ENABLE=0` — Runtime kill-switch forcing all `SIGSYS` traps through Wine's original handler.
+- `SUD_FASTRET_STAGE2=1` — Requests `PR_SYS_DISPATCH_TRAMPOLINE_ON` (`3`) kernel dispatch targeting `__wine_sud_kernel_trampoline`, falling back transparently to Stage 1 `SIGSYS` fast-return on stock kernels.
+- `SUD_FASTRET_ATTEST=1` — Opt-in constructor IPC handshake to `sud-attestd` (via `SUD_ATTEST_SOCK`, default `/run/sud-attestd/attest.sock`) to register the process under `EpicGames/eac-ebpf` and record host posture.
 
-Place `libsud_fastret.so` inside a path visible to Steam's `pressure-vessel` container (such as the game's install folder or `~/.steam/steam/`) and either patch via `DT_NEEDED` (`scripts/patch_proton_dt_needed.sh --add`) or set Steam Launch Options:
+### Local Evaluation with Wine / Proton
+
+For local benchmarking or profiling (not intended for protected online multiplayer sessions without vendor integration), stage `libsud_fastret.so` inside a path visible to the container/prefix and run:
 
 ```bash
-SUD_FASTRET_STATS=1 LD_PRELOAD="/home/$USER/.steam/steam/libsud_fastret.so:$LD_PRELOAD" %command%
+SUD_FASTRET_STATS=1 LD_PRELOAD="/path/to/libsud_fastret.so:$LD_PRELOAD" %command%
 ```
 
-Check Steam's `PROTON_LOG=1` output (`~/steam-<appid>.log`) on exit for the `[libsud_fastret]` profile table showing the exact Windows `Nt*` syscall IDs hammered by the game.
+Or check your Linux host's readiness for BPF LSM + Lockdown + TPM 2.0 integrity stacks:
+
+```bash
+./build/sud-attest-check
+./build/sud-attest-check --json
+```
