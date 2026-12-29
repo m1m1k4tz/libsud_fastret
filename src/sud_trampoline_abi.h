@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /*
- * Stage 2 Linux kernel RFC prctl mode (PR_SET_SYSCALL_USER_DISPATCH).
+ * Stage 2 Linux kernel RFC v2 prctl mode (PR_SET_SYSCALL_USER_DISPATCH).
  * On stock kernels (Linux 5.11–6.x without the Stage 2 patch), prctl() returns
  * -EINVAL and libsud_fastret transparently falls back to Stage 1 SIGSYS fast-return.
  */
@@ -15,13 +15,16 @@
 
 /*
  * Per-thread Stage 2 kernel->userspace trampoline TLS control block.
+ * Matches `struct syscall_user_dispatch_trampoline` in kernel RFC v2 byte-for-byte.
  * Offsets must match __sud_kernel_trampoline in src/trampoline_x86_64.S exactly.
  */
 struct sud_trampoline_tls {
-    volatile char *selector_ptr;   /* +0:  Wine's per-thread SUD selector byte */
-    uint64_t       saved_rip;      /* +8:  exact PE return RIP (syscall + 2) */
-    uint64_t       saved_rflags;   /* +16: exact PE saved RFLAGS */
-    uint64_t       trampoline_rip; /* +24: &__sud_kernel_trampoline */
+    uint64_t       flags;          /* +0:  PR_SYS_DISPATCH_EXCLUSIVE_ON (1) or INCLUSIVE_ON (2) */
+    volatile char *selector_ptr;   /* +8:  Wine's per-thread SUD selector byte */
+    uint64_t       saved_rip;      /* +16: Written by kernel: exact PE return RIP (syscall + 2) */
+    uint64_t       saved_rflags;   /* +24: Written by kernel: exact PE saved RFLAGS */
+    uint64_t       trampoline_rip; /* +32: &__sud_kernel_trampoline */
+    uint64_t       reserved;       /* +40: Must be 0 */
 };
 
 /*

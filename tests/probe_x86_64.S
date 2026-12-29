@@ -336,12 +336,12 @@ sud_probe_stage2_call:
 
     mov qword ptr [rdi + 112], rsp  /* snap->rsp_before */
 
-    /* Populate Stage 2 TLS block as kernel would before SYSRETQ */
+    /* Populate Stage 2 TLS block (RFC v2) as kernel would before SYSRETQ */
     lea rax, [rip + .Lstage2_ret]
-    mov qword ptr [rsi + 8], rax    /* tls->saved_rip */
+    mov qword ptr [rsi + 16], rax   /* tls->saved_rip */
     mov rax, qword ptr [rdi + 96]
-    mov qword ptr [rsi + 16], rax   /* tls->saved_rflags */
-    mov rax, qword ptr [rsi + 0]    /* tls->selector_ptr */
+    mov qword ptr [rsi + 24], rax   /* tls->saved_rflags */
+    mov rax, qword ptr [rsi + 8]    /* tls->selector_ptr */
     mov byte ptr [rax], 0           /* *selector = ALLOW */
 
     /* Load custom MXCSR & XMM0-XMM15 */
@@ -460,9 +460,9 @@ sud_probe_stage2_avx:
     push rdx                        /* [rsp + 0] = trampoline */
 
     lea rax, [rip + .Lstage2_avx_ret]
-    mov qword ptr [rsi + 8], rax    /* tls->saved_rip */
-    mov qword ptr [rsi + 16], 0x202 /* tls->saved_rflags */
-    mov rax, qword ptr [rsi + 0]    /* tls->selector_ptr */
+    mov qword ptr [rsi + 16], rax   /* tls->saved_rip */
+    mov qword ptr [rsi + 24], 0x202 /* tls->saved_rflags */
+    mov rax, qword ptr [rsi + 8]    /* tls->selector_ptr */
     mov byte ptr [rax], 0           /* *selector = ALLOW */
 
     ldmxcsr dword ptr [rdi + 32]

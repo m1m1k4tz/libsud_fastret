@@ -64,11 +64,14 @@ _Static_assert(REG_RDI == 8 && REG_RSI == 9 && REG_RBP == 10 && REG_RBX == 11, "
 _Static_assert(REG_RDX == 12 && REG_RAX == 13 && REG_RCX == 14, "gregs RDX-RCX");
 _Static_assert(REG_RSP == 15 && REG_RIP == 16 && REG_EFL == 17, "gregs RSP-EFL");
 
-/* Verify Stage 2 TLS block layout assumed by __sud_kernel_trampoline */
-_Static_assert(__builtin_offsetof(struct sud_trampoline_tls, selector_ptr) == 0, "tls selector_ptr");
-_Static_assert(__builtin_offsetof(struct sud_trampoline_tls, saved_rip) == 8, "tls saved_rip");
-_Static_assert(__builtin_offsetof(struct sud_trampoline_tls, saved_rflags) == 16, "tls saved_rflags");
-_Static_assert(__builtin_offsetof(struct sud_trampoline_tls, trampoline_rip) == 24, "tls trampoline_rip");
+/* Verify Stage 2 TLS block layout (kernel RFC v2) assumed by __sud_kernel_trampoline */
+_Static_assert(__builtin_offsetof(struct sud_trampoline_tls, flags) == 0, "tls flags");
+_Static_assert(__builtin_offsetof(struct sud_trampoline_tls, selector_ptr) == 8, "tls selector_ptr");
+_Static_assert(__builtin_offsetof(struct sud_trampoline_tls, saved_rip) == 16, "tls saved_rip");
+_Static_assert(__builtin_offsetof(struct sud_trampoline_tls, saved_rflags) == 24, "tls saved_rflags");
+_Static_assert(__builtin_offsetof(struct sud_trampoline_tls, trampoline_rip) == 32, "tls trampoline_rip");
+_Static_assert(__builtin_offsetof(struct sud_trampoline_tls, reserved) == 40, "tls reserved");
+_Static_assert(sizeof(struct sud_trampoline_tls) == 48, "tls size");
 
 extern void sud_fast_return_trampoline(const mcontext_t *mc,
                                        uint64_t ntstatus,
@@ -120,7 +123,7 @@ static __thread volatile char *tls_sud_selector
 
 /* Per-thread Stage 2 kernel-trampoline control block (initial-exec, zero PLT) */
 __thread struct sud_trampoline_tls tls_trampoline
-    __attribute__((tls_model("initial-exec"), visibility("hidden"))) = { 0, 0, 0, 0 };
+    __attribute__((tls_model("initial-exec"), visibility("hidden"))) = { 0, 0, 0, 0, 0, 0 };
 
 /* Lock-free profiler counters for Windows Nt* syscall IDs (0x000..0x3FF) */
 #define MAX_TRACKED_SYSCALLS 1024
@@ -605,16 +608,28 @@ static void resolve_real_sigaction(void)
 
 static inline void update_tls_sud_selector(unsigned long mode, unsigned long selector_arg)
 {
-    if (mode == PR_SYS_DISPATCH_EXCLUSIVE_ON ||
-        mode == PR_SYS_DISPATCH_INCLUSIVE_ON ||
-        mode == PR_SYS_DISPATCH_TRAMPOLINE_ON) {
+    if (mode == PR_SYS_DISPATCH_EXCLUSIVE_ON || mode == PR_SYS_DISPATCH_INCLUSIVE_ON) {
         volatile char *sel = (volatile char *)(uintptr_t)selector_arg;
         tls_sud_selector              = sel;
+        tls_trampoline.flags          = mode;
         tls_trampoline.selector_ptr   = sel;
         tls_trampoline.trampoline_rip = (uint64_t)(uintptr_t)&__sud_kernel_trampoline;
+        tls_trampoline.reserved       = 0;
+    } else if (mode == PR_SYS_DISPATCH_TRAMPOLINE_ON) {
+        const struct sud_trampoline_tls *cfg =
+            (const struct sud_trampoline_tls *)(uintptr_t)selector_arg;
+        if (cfg) {
+            tls_sud_selector              = cfg->selector_ptr;
+            tls_trampoline.flags          = cfg->flags;
+            tls_trampoline.selector_ptr   = cfg->selector_ptr;
+            tls_trampoline.trampoline_rip = cfg->trampoline_rip;
+            tls_trampoline.reserved       = 0;
+        }
     } else if (mode == PR_SYS_DISPATCH_OFF) {
         tls_sud_selector            = NULL;
+        tls_trampoline.flags        = 0;
         tls_trampoline.selector_ptr = NULL;
+        tls_trampoline.reserved     = 0;
     }
 }
 
@@ -647,11 +662,14 @@ int prctl(int option, ...)
 
     resolve_real_prctl();
 
-    /* Optional Stage 2 upgrade when SUD_FASTRET_STAGE2=1 on kernels supporting PR_SYS_DISPATCH_TRAMPOLINE_ON */
+    /* Optional Stage 2 upgrade (RFC v2) supporting both EXCLUSIVE_ON and INCLUSIVE_ON */
     if (option == PR_SET_SYSCALL_USER_DISPATCH && g_try_stage2 && g_enable_fastret &&
-        arg2 == PR_SYS_DISPATCH_EXCLUSIVE_ON && arg5 != 0) {
+        (arg2 == PR_SYS_DISPATCH_EXCLUSIVE_ON || arg2 == PR_SYS_DISPATCH_INCLUSIVE_ON) &&
+        arg5 != 0) {
+        tls_trampoline.flags          = arg2;
         tls_trampoline.selector_ptr   = (volatile char *)(uintptr_t)arg5;
         tls_trampoline.trampoline_rip = (uint64_t)(uintptr_t)&__sud_kernel_trampoline;
+        tls_trampoline.reserved       = 0;
         int s2_ret = real_prctl(option, PR_SYS_DISPATCH_TRAMPOLINE_ON, arg3, arg4,
                                 (unsigned long)(uintptr_t)&tls_trampoline);
         if (s2_ret == 0) {
@@ -684,9 +702,13 @@ long syscall(long number, ...)
     resolve_real_syscall();
 
     if (number == SYS_prctl && a1 == PR_SET_SYSCALL_USER_DISPATCH &&
-        g_try_stage2 && g_enable_fastret && a2 == PR_SYS_DISPATCH_EXCLUSIVE_ON && a5 != 0) {
+        g_try_stage2 && g_enable_fastret &&
+        (a2 == PR_SYS_DISPATCH_EXCLUSIVE_ON || a2 == PR_SYS_DISPATCH_INCLUSIVE_ON) &&
+        a5 != 0) {
+        tls_trampoline.flags          = a2;
         tls_trampoline.selector_ptr   = (volatile char *)(uintptr_t)a5;
         tls_trampoline.trampoline_rip = (uint64_t)(uintptr_t)&__sud_kernel_trampoline;
+        tls_trampoline.reserved       = 0;
         long s2_ret = real_syscall(SYS_prctl, a1, PR_SYS_DISPATCH_TRAMPOLINE_ON, a3, a4,
                                    (unsigned long)(uintptr_t)&tls_trampoline, 0UL);
         if (s2_ret == 0) {

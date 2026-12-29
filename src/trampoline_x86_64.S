@@ -153,9 +153,10 @@ sud_safe_access_fault:
  *   - RAX = Windows Nt* syscall ID
  *   - R10, RDX, R8, R9 + [RSP + 0x28...] = exact Win64 syscall arguments
  *   - RSP = exact PE stack at `syscall`
- *   - tls_trampoline.selector_ptr (+0) = Wine's selector (cleared to ALLOW by kernel)
- *   - tls_trampoline.saved_rip    (+8) = exact PE return address (syscall + 2)
- *   - tls_trampoline.saved_rflags (+16) = exact PE saved RFLAGS
+ *   - tls_trampoline.flags        (+0)  = PR_SYS_DISPATCH_EXCLUSIVE_ON or INCLUSIVE_ON
+ *   - tls_trampoline.selector_ptr (+8)  = Wine's selector (cleared to ALLOW by kernel)
+ *   - tls_trampoline.saved_rip    (+16) = exact PE return address (syscall + 2)
+ *   - tls_trampoline.saved_rflags (+24) = exact PE saved RFLAGS
  */
 .globl __sud_kernel_trampoline
 .type __sud_kernel_trampoline, @function
@@ -204,11 +205,11 @@ __wine_sud_kernel_trampoline:
     pop rbp                             /* RSP is now exact win_rsp */
 
     /* Stage saved_rip and saved_rflags on target Windows stack (no Win64 red zone) */
-    mov r11, qword ptr [rcx + 8]        /* tls_trampoline.saved_rip */
+    mov r11, qword ptr [rcx + 16]       /* tls_trampoline.saved_rip */
     mov qword ptr [rsp - 8], r11        /* [win_rsp - 8]  = saved_rip */
-    mov r11, qword ptr [rcx + 16]       /* tls_trampoline.saved_rflags (kept in R11 for SYSRETQ) */
+    mov r11, qword ptr [rcx + 24]       /* tls_trampoline.saved_rflags (kept in R11 for SYSRETQ) */
     mov qword ptr [rsp - 16], r11       /* [win_rsp - 16] = saved_rflags */
-    mov rcx, qword ptr [rcx + 0]        /* tls_trampoline.selector_ptr */
+    mov rcx, qword ptr [rcx + 8]        /* tls_trampoline.selector_ptr */
     sub rsp, 16                         /* RSP -> [saved_rflags, saved_rip] */
 
     popfq                               /* Restore RFLAGS; RSP -> [win_rsp - 8] */

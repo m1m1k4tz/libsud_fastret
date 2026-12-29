@@ -68,9 +68,9 @@ make bench    # Run 500,000-call NtQueryPerformanceCounter benchmark
 | Stage 1 Fast-Return (`LD_PRELOAD`, zero `rt_sigreturn`) | 1068.74 ms | **2,137.5 ns/call** | **1,049.1 ns/call** (-32.9%) | **1.49×** |
 | Stage 2 Trampoline (`__wine_sud_kernel_trampoline` user-space floor, zero `SIGSYS`/`xsave`) | 43.68 ms | **87.4 ns/call** | **3,099.2 ns/call** (-97.3%) | **36.5×** *(user-space floor)* |
 
-## Stage 2 Linux Kernel RFC Patch (`PR_SYS_DISPATCH_TRAMPOLINE_ON`)
+## Stage 2 Linux Kernel RFC v2 Patch (`PR_SYS_DISPATCH_TRAMPOLINE_ON`)
 
-An upstream-ready RFC patch for Linux 6.x x86_64 is included at [`kernel/0001-entry-sud-add-PR_SYS_DISPATCH_TRAMPOLINE_ON.patch`](kernel/0001-entry-sud-add-PR_SYS_DISPATCH_TRAMPOLINE_ON.patch) (verified cleanly via `git apply --check` against `torvalds/linux`). It adds `PR_SYS_DISPATCH_TRAMPOLINE_ON` (`3`) to `PR_SET_SYSCALL_USER_DISPATCH`, setting `regs->ip = regs->cx = trampoline_rip` and `regs->r11 = regs->flags` so `do_syscall_64()` exits directly via hardware `SYSRETQ` into `__wine_sud_kernel_trampoline` without `SIGSYS` delivery or `fpu__clear_user_states()`.
+An upstream-ready RFC v2 patch for Linux 6.x x86_64 is included at [`kernel/0001-entry-sud-add-PR_SYS_DISPATCH_TRAMPOLINE_ON.patch`](kernel/0001-entry-sud-add-PR_SYS_DISPATCH_TRAMPOLINE_ON.patch) (verified cleanly via `git apply --check` against `torvalds/linux`). It adds `PR_SYS_DISPATCH_TRAMPOLINE_ON` (`3`) and the 48-byte `struct syscall_user_dispatch_trampoline` (`flags`, `selector_ptr`, `saved_rip`, `saved_rflags`, `trampoline_rip`, `reserved`)—supporting both `EXCLUSIVE` and `INCLUSIVE` modes, splitting x86-64 hooks into `arch/x86/include/asm/syscall.h`, enforcing runtime 4-level/LA57 `TASK_SIZE_MAX` & `__VIRTUAL_MASK` canonical checks, rejecting cross-task ptrace configuration, preserving `untagged_addr()` LAM safety, and clearing trampoline state on `fork()`/`clone()`.
 
 ## Environment Variables
 

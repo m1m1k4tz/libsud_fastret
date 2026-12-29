@@ -145,11 +145,21 @@ _Static_assert(offsetof(struct sysretq_result, r11_out) == 16, "sysretq r11_out"
 _Static_assert(offsetof(struct sysretq_result, rflags_out) == 24, "sysretq rflags_out");
 
 struct sud_trampoline_tls {
+    uint64_t       flags;
     volatile char *selector_ptr;
     uint64_t       saved_rip;
     uint64_t       saved_rflags;
     uint64_t       trampoline_rip;
+    uint64_t       reserved;
 };
+
+_Static_assert(offsetof(struct sud_trampoline_tls, flags) == 0, "tls flags");
+_Static_assert(offsetof(struct sud_trampoline_tls, selector_ptr) == 8, "tls selector_ptr");
+_Static_assert(offsetof(struct sud_trampoline_tls, saved_rip) == 16, "tls saved_rip");
+_Static_assert(offsetof(struct sud_trampoline_tls, saved_rflags) == 24, "tls saved_rflags");
+_Static_assert(offsetof(struct sud_trampoline_tls, trampoline_rip) == 32, "tls trampoline_rip");
+_Static_assert(offsetof(struct sud_trampoline_tls, reserved) == 40, "tls reserved");
+_Static_assert(sizeof(struct sud_trampoline_tls) == 48, "tls size");
 
 extern void sud_probe_syscall(struct reg_snapshot *snap, void *pe_stub);
 extern void sud_probe_avx_syscall(struct avx_snapshot *snap, void *pe_stub);

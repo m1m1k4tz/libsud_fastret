@@ -21,10 +21,12 @@
 #endif
 
 struct sud_trampoline_tls {
+    uint64_t       flags;
     volatile char *selector_ptr;
     uint64_t       saved_rip;
     uint64_t       saved_rflags;
     uint64_t       trampoline_rip;
+    uint64_t       reserved;
 };
 
 static volatile char g_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
@@ -62,9 +64,9 @@ static inline uint64_t invoke_stage2_qpc(int64_t *qpc_out,
     uint64_t status;
     __asm__ volatile(
         "lea 1f(%%rip), %%rax\n\t"
-        "mov %%rax, 8(%[tls])\n\t"          /* tls->saved_rip = 1f */
-        "movq $0x202, 16(%[tls])\n\t"       /* tls->saved_rflags */
-        "mov 0(%[tls]), %%rax\n\t"
+        "mov %%rax, 16(%[tls])\n\t"         /* tls->saved_rip = 1f */
+        "movq $0x202, 24(%[tls])\n\t"       /* tls->saved_rflags */
+        "mov 8(%[tls]), %%rax\n\t"
         "movb $0, (%%rax)\n\t"              /* *selector = ALLOW */
         "mov $0x31, %%eax\n\t"              /* NtQueryPerformanceCounter */
         "mov %[qpc], %%r10\n\t"             /* arg1 = qpc_out */
