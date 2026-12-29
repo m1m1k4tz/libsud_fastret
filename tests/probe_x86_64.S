@@ -302,4 +302,221 @@ sud_probe_ntqip:
     ret
 .size sud_probe_ntqip, .-sud_probe_ntqip
 
+/*
+ * void sud_probe_stage2_call(struct reg_snapshot *snap,
+ *                            struct sud_trampoline_tls *tls,
+ *                            void *trampoline,
+ *                            uint64_t *rcx_out,
+ *                            uint64_t *r11_out);
+ *
+ * Simulates exact Stage 2 kernel SYSRETQ arrival at __wine_sud_kernel_trampoline:
+ *   - Writes tls->saved_rip = &.Lstage2_ret, tls->saved_rflags = snap->rflags_in
+ *   - Clears *tls->selector_ptr = 0 (ALLOW)
+ *   - Loads GPRs, MXCSR, XMM0-XMM15, RFLAGS
+ *   - Clobbers RCX = trampoline and R11 = 0xDEADBEEF (as hardware SYSRETQ does)
+ *   - Jumps directly into trampoline (zero kernel SIGSYS, zero xsave)
+ */
+.globl sud_probe_stage2_call
+.type sud_probe_stage2_call, @function
+sud_probe_stage2_call:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+
+    sub rsp, 8
+    stmxcsr dword ptr [rsp]
+
+    push r8                         /* [rsp + 24] = r11_out */
+    push rcx                        /* [rsp + 16] = rcx_out */
+    push rdi                        /* [rsp + 8]  = snap */
+    push rdx                        /* [rsp + 0]  = trampoline */
+
+    mov qword ptr [rdi + 112], rsp  /* snap->rsp_before */
+
+    /* Populate Stage 2 TLS block as kernel would before SYSRETQ */
+    lea rax, [rip + .Lstage2_ret]
+    mov qword ptr [rsi + 8], rax    /* tls->saved_rip */
+    mov rax, qword ptr [rdi + 96]
+    mov qword ptr [rsi + 16], rax   /* tls->saved_rflags */
+    mov rax, qword ptr [rsi + 0]    /* tls->selector_ptr */
+    mov byte ptr [rax], 0           /* *selector = ALLOW */
+
+    /* Load custom MXCSR & XMM0-XMM15 */
+    ldmxcsr dword ptr [rdi + 120]
+    movdqu xmm0,  xmmword ptr [rdi + 256]
+    movdqu xmm1,  xmmword ptr [rdi + 272]
+    movdqu xmm2,  xmmword ptr [rdi + 288]
+    movdqu xmm3,  xmmword ptr [rdi + 304]
+    movdqu xmm4,  xmmword ptr [rdi + 320]
+    movdqu xmm5,  xmmword ptr [rdi + 336]
+    movdqu xmm6,  xmmword ptr [rdi + 352]
+    movdqu xmm7,  xmmword ptr [rdi + 368]
+    movdqu xmm8,  xmmword ptr [rdi + 384]
+    movdqu xmm9,  xmmword ptr [rdi + 400]
+    movdqu xmm10, xmmword ptr [rdi + 416]
+    movdqu xmm11, xmmword ptr [rdi + 432]
+    movdqu xmm12, xmmword ptr [rdi + 448]
+    movdqu xmm13, xmmword ptr [rdi + 464]
+    movdqu xmm14, xmmword ptr [rdi + 480]
+    movdqu xmm15, xmmword ptr [rdi + 496]
+
+    /* Load caller GPRs + syscall args */
+    mov rbx, qword ptr [rdi + 0]
+    mov rbp, qword ptr [rdi + 8]
+    mov r12, qword ptr [rdi + 16]
+    mov r13, qword ptr [rdi + 24]
+    mov r14, qword ptr [rdi + 32]
+    mov r15, qword ptr [rdi + 40]
+    mov rdx, qword ptr [rdi + 48]
+    mov rsi, qword ptr [rdi + 56]
+    mov r8,  qword ptr [rdi + 72]
+    mov r9,  qword ptr [rdi + 80]
+    mov r10, qword ptr [rdi + 88]
+    mov rax, qword ptr [rdi + 104]
+
+    push qword ptr [rdi + 96]
+    popfq
+
+    mov rdi, qword ptr [rdi + 64]
+
+    /* Simulate SYSRETQ arrival: RCX = trampoline, R11 = clobbered, jmp trampoline */
+    mov rcx, qword ptr [rsp + 0]
+    mov r11, 0xDEADBEEF
+    jmp rcx
+
+.Lstage2_ret:
+    /* Immediately capture RFLAGS, RCX, R11 before modifying anything */
+    pushfq
+    cld
+    push rcx
+    mov rcx, qword ptr [rsp + 32]   /* rcx_out (rsp + 16 before 2 pushes) */
+    pop qword ptr [rcx]             /* *rcx_out = post-return RCX */
+    mov rcx, qword ptr [rsp + 32]   /* r11_out (rsp + 24 before 1 push) */
+    mov qword ptr [rcx], r11        /* *r11_out = post-return R11 */
+
+    mov rcx, qword ptr [rsp + 16]   /* snap */
+    mov qword ptr [rcx + 232], rax  /* snap->rax_out */
+    pop qword ptr [rcx + 224]       /* snap->rflags_out; RSP back to rsp_before */
+    mov qword ptr [rcx + 240], rsp  /* snap->rsp_after */
+    stmxcsr dword ptr [rcx + 248]   /* snap->mxcsr_out */
+
+    mov qword ptr [rcx + 128], rbx
+    mov qword ptr [rcx + 136], rbp
+    mov qword ptr [rcx + 144], r12
+    mov qword ptr [rcx + 152], r13
+    mov qword ptr [rcx + 160], r14
+    mov qword ptr [rcx + 168], r15
+    mov qword ptr [rcx + 176], rdx
+    mov qword ptr [rcx + 184], rsi
+    mov qword ptr [rcx + 192], rdi
+    mov qword ptr [rcx + 200], r8
+    mov qword ptr [rcx + 208], r9
+    mov qword ptr [rcx + 216], r10
+
+    movdqu xmmword ptr [rcx + 512], xmm0
+    movdqu xmmword ptr [rcx + 528], xmm1
+    movdqu xmmword ptr [rcx + 544], xmm2
+    movdqu xmmword ptr [rcx + 560], xmm3
+    movdqu xmmword ptr [rcx + 576], xmm4
+    movdqu xmmword ptr [rcx + 592], xmm5
+    movdqu xmmword ptr [rcx + 608], xmm6
+    movdqu xmmword ptr [rcx + 624], xmm7
+    movdqu xmmword ptr [rcx + 640], xmm8
+    movdqu xmmword ptr [rcx + 656], xmm9
+    movdqu xmmword ptr [rcx + 672], xmm10
+    movdqu xmmword ptr [rcx + 688], xmm11
+    movdqu xmmword ptr [rcx + 704], xmm12
+    movdqu xmmword ptr [rcx + 720], xmm13
+    movdqu xmmword ptr [rcx + 736], xmm14
+    movdqu xmmword ptr [rcx + 752], xmm15
+
+    add rsp, 32
+    ldmxcsr dword ptr [rsp]
+    add rsp, 8
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.size sud_probe_stage2_call, .-sud_probe_stage2_call
+
+/*
+ * void sud_probe_stage2_avx(struct avx_snapshot *snap,
+ *                           struct sud_trampoline_tls *tls,
+ *                           void *trampoline);
+ */
+.globl sud_probe_stage2_avx
+.type sud_probe_stage2_avx, @function
+sud_probe_stage2_avx:
+    sub rsp, 8
+    stmxcsr dword ptr [rsp]
+    push rdi                        /* [rsp + 8] = snap */
+    push rdx                        /* [rsp + 0] = trampoline */
+
+    lea rax, [rip + .Lstage2_avx_ret]
+    mov qword ptr [rsi + 8], rax    /* tls->saved_rip */
+    mov qword ptr [rsi + 16], 0x202 /* tls->saved_rflags */
+    mov rax, qword ptr [rsi + 0]    /* tls->selector_ptr */
+    mov byte ptr [rax], 0           /* *selector = ALLOW */
+
+    ldmxcsr dword ptr [rdi + 32]
+    vmovdqu ymm0,  ymmword ptr [rdi + 64]
+    vmovdqu ymm1,  ymmword ptr [rdi + 96]
+    vmovdqu ymm2,  ymmword ptr [rdi + 128]
+    vmovdqu ymm3,  ymmword ptr [rdi + 160]
+    vmovdqu ymm4,  ymmword ptr [rdi + 192]
+    vmovdqu ymm5,  ymmword ptr [rdi + 224]
+    vmovdqu ymm6,  ymmword ptr [rdi + 256]
+    vmovdqu ymm7,  ymmword ptr [rdi + 288]
+    vmovdqu ymm8,  ymmword ptr [rdi + 320]
+    vmovdqu ymm9,  ymmword ptr [rdi + 352]
+    vmovdqu ymm10, ymmword ptr [rdi + 384]
+    vmovdqu ymm11, ymmword ptr [rdi + 416]
+    vmovdqu ymm12, ymmword ptr [rdi + 448]
+    vmovdqu ymm13, ymmword ptr [rdi + 480]
+    vmovdqu ymm14, ymmword ptr [rdi + 512]
+    vmovdqu ymm15, ymmword ptr [rdi + 544]
+
+    mov rax, qword ptr [rdi + 0]
+    mov r10, qword ptr [rdi + 8]
+    mov rdx, qword ptr [rdi + 16]
+
+    mov rcx, qword ptr [rsp + 0]
+    jmp rcx
+
+.Lstage2_avx_ret:
+    mov rcx, qword ptr [rsp + 8]
+    mov qword ptr [rcx + 24], rax
+    stmxcsr dword ptr [rcx + 36]
+
+    vmovdqu ymmword ptr [rcx + 576],  ymm0
+    vmovdqu ymmword ptr [rcx + 608],  ymm1
+    vmovdqu ymmword ptr [rcx + 640],  ymm2
+    vmovdqu ymmword ptr [rcx + 672],  ymm3
+    vmovdqu ymmword ptr [rcx + 704],  ymm4
+    vmovdqu ymmword ptr [rcx + 736],  ymm5
+    vmovdqu ymmword ptr [rcx + 768],  ymm6
+    vmovdqu ymmword ptr [rcx + 800],  ymm7
+    vmovdqu ymmword ptr [rcx + 832],  ymm8
+    vmovdqu ymmword ptr [rcx + 864],  ymm9
+    vmovdqu ymmword ptr [rcx + 896],  ymm10
+    vmovdqu ymmword ptr [rcx + 928],  ymm11
+    vmovdqu ymmword ptr [rcx + 960],  ymm12
+    vmovdqu ymmword ptr [rcx + 992],  ymm13
+    vmovdqu ymmword ptr [rcx + 1024], ymm14
+    vmovdqu ymmword ptr [rcx + 1056], ymm15
+    vzeroupper
+
+    add rsp, 16
+    ldmxcsr dword ptr [rsp]
+    add rsp, 8
+    ret
+.size sud_probe_stage2_avx, .-sud_probe_stage2_avx
+
 .section .note.GNU-stack,"",@progbits

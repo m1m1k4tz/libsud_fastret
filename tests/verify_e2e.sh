@@ -5,7 +5,7 @@ LIB="./libsud_fastret.so"
 BIN="./test_correctness"
 
 echo "=== [E2E 1/5] ELF symbol exports & zero-SIMD / zero-PLT hot-path audit ==="
-for sym in prctl syscall sigaction __sigaction; do
+for sym in prctl syscall sigaction __sigaction __sud_kernel_trampoline __wine_sud_kernel_trampoline; do
     if ! nm -D "$LIB" | grep -qE " T ${sym}$"; then
         echo "FAIL: missing exported symbol '${sym}' in ${LIB}" >&2
         exit 1
@@ -15,12 +15,12 @@ if objdump -d "$LIB" | grep -qE '%[xyz]mm[0-9]'; then
     echo "FAIL: vector instruction found in ${LIB} (violates -mgeneral-regs-only)" >&2
     exit 1
 fi
-HOT_DISASM="$(objdump -d "$LIB" | sed -n '/<fast_sigsys_handler>:/,/^$/p; /<sud_fast_return_trampoline>:/,/^$/p')"
+HOT_DISASM="$(objdump -d "$LIB" | sed -n '/<fast_sigsys_handler>:/,/^$/p; /<sud_fast_return_trampoline>:/,/^$/p; /<__sud_kernel_trampoline>:/,/^$/p')"
 if echo "$HOT_DISASM" | grep -q '__tls_get_addr'; then
     echo "FAIL: __tls_get_addr PLT call found in hot path (expected initial-exec TLS)" >&2
     exit 1
 fi
-echo "[PASS] Exported hooks verified (prctl, syscall, sigaction, __sigaction) + 0 XMM/YMM/ZMM + 0 __tls_get_addr in hot path"
+echo "[PASS] Exported hooks + Stage 2 trampoline verified + 0 XMM/YMM/ZMM + 0 __tls_get_addr in hot path"
 
 echo ""
 echo "=== [E2E 2/5] Correctness suite: Baseline (no LD_PRELOAD) ==="

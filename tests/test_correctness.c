@@ -144,6 +144,13 @@ _Static_assert(offsetof(struct sysretq_result, rcx_out) == 8, "sysretq rcx_out")
 _Static_assert(offsetof(struct sysretq_result, r11_out) == 16, "sysretq r11_out");
 _Static_assert(offsetof(struct sysretq_result, rflags_out) == 24, "sysretq rflags_out");
 
+struct sud_trampoline_tls {
+    volatile char *selector_ptr;
+    uint64_t       saved_rip;
+    uint64_t       saved_rflags;
+    uint64_t       trampoline_rip;
+};
+
 extern void sud_probe_syscall(struct reg_snapshot *snap, void *pe_stub);
 extern void sud_probe_avx_syscall(struct avx_snapshot *snap, void *pe_stub);
 extern uint64_t sud_probe_guard_page(void *pe_stub, uint64_t nr,
@@ -155,6 +162,14 @@ extern void sud_probe_sysretq(void *pe_stub, uint64_t nr, uint64_t arg1_r10,
 extern uint64_t sud_probe_ntqip(void *pe_stub, uint64_t nr, uint64_t handle,
                                 uint64_t info_class, void *info_buf,
                                 uint64_t info_len, uint32_t *ret_len_out);
+extern void sud_probe_stage2_call(struct reg_snapshot *snap,
+                                  struct sud_trampoline_tls *tls,
+                                  void *trampoline,
+                                  uint64_t *rcx_out,
+                                  uint64_t *r11_out);
+extern void sud_probe_stage2_avx(struct avx_snapshot *snap,
+                                 struct sud_trampoline_tls *tls,
+                                 void *trampoline);
 
 /* Direct declaration of glibc's internal strong symbol alias for sigaction */
 extern int __sigaction(int signum, const struct sigaction *act, struct sigaction *oldact);
@@ -1286,6 +1301,135 @@ static void test_pe_ssn_auto_discovery(void)
     printf("[PASS] test_pe_ssn_auto_discovery (in-memory PE64 ntdll.dll shifted SSNs 0x0131/0x015a/0x0119/0x0146)\n");
 }
 
+/* Test 13: Stage 2 __wine_sud_kernel_trampoline (zero-SIGSYS, zero-xsave, zero-rt_sigreturn) */
+static void test_stage2_kernel_trampoline(void)
+{
+    if (!g_expect_fastret) {
+        printf("[SKIP] test_stage2_kernel_trampoline (requires LD_PRELOAD libsud_fastret.so)\n");
+        return;
+    }
+
+    typedef struct sud_trampoline_tls *(*get_tls_fn)(void);
+    get_tls_fn get_tls = (get_tls_fn)(uintptr_t)dlsym(RTLD_DEFAULT, "sud_fastret_get_trampoline_tls");
+    void *tramp = dlsym(RTLD_DEFAULT, "__wine_sud_kernel_trampoline");
+    void *tramp_alias = dlsym(RTLD_DEFAULT, "__sud_kernel_trampoline");
+    CHECK(get_tls != NULL && tramp != NULL && tramp == tramp_alias,
+          "missing __wine_sud_kernel_trampoline / sud_fastret_get_trampoline_tls exports");
+
+    struct sud_trampoline_tls *tls = get_tls();
+    CHECK(tls != NULL && tls->trampoline_rip == (uint64_t)(uintptr_t)tramp,
+          "tls_trampoline.trampoline_rip mismatch");
+
+    /* Bind this thread's selector into tls_trampoline (mirrors Stage 2 prctl setup) */
+    tls_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    tls->selector_ptr = &tls_selector;
+    tls_fallback_hits = 0;
+
+    /* 13a. 10,000 Stage 2 fast-returns checking GPRs, RSP, RFLAGS+DF, MXCSR, XMM0-15, RCX/R11 */
+    int64_t qpc = 0, freq = 0, zero_delay = 0;
+    uint64_t ft = 0;
+    struct reg_snapshot snap;
+    uint64_t rcx_out = 0, r11_out = 0;
+
+    for (uint64_t i = 0; i < 10000; i++) {
+        uint64_t nr, arg1, arg2;
+        if ((i & 3U) == 0) {
+            nr = WIN64_NtQueryPerformanceCounter;
+            arg1 = (uint64_t)(uintptr_t)&qpc;
+            arg2 = (uint64_t)(uintptr_t)&freq;
+        } else if ((i & 3U) == 1) {
+            nr = WIN64_NtQuerySystemTime;
+            arg1 = (uint64_t)(uintptr_t)&ft;
+            arg2 = 0;
+        } else if ((i & 3U) == 2) {
+            nr = WIN64_NtDelayExecution;
+            arg1 = 0;
+            arg2 = (uint64_t)(uintptr_t)&zero_delay;
+        } else {
+            nr = WIN64_NtYieldExecution;
+            arg1 = 0;
+            arg2 = 0;
+        }
+
+        fill_pattern_snap(&snap, i, nr, arg1, arg2);
+        sud_probe_stage2_call(&snap, tls, tramp, &rcx_out, &r11_out);
+
+        CHECK(snap.rax_out == STATUS_SUCCESS, "Stage 2 iter=%lu nr=0x%lx status=0x%lx",
+              (unsigned long)i, (unsigned long)nr, (unsigned long)snap.rax_out);
+        CHECK(tls_selector == SYSCALL_DISPATCH_FILTER_BLOCK,
+              "Stage 2 iter=%lu did not re-arm selector=BLOCK", (unsigned long)i);
+        CHECK(rcx_out == tls->saved_rip,
+              "Stage 2 SYSRETQ RCX hygiene failed (got 0x%lx expected 0x%lx)",
+              (unsigned long)rcx_out, (unsigned long)tls->saved_rip);
+        CHECK((r11_out & ARITH_DF_RFLAGS_MASK) == (snap.rflags_in & ARITH_DF_RFLAGS_MASK),
+              "Stage 2 SYSRETQ R11 hygiene failed");
+        verify_preserved_state(&snap, i, "stage2_fastret");
+    }
+    CHECK(qpc > 0 && freq == 10000000LL && ft > 130000000000000000ULL,
+          "Stage 2 QPC/FILETIME outputs invalid");
+    CHECK(tls_fallback_hits == 0, "Stage 2 hot path saw %lu unexpected fallbacks",
+          (unsigned long)tls_fallback_hits);
+
+    /* 13b. 1,000 Stage 2 full 256-bit AVX YMM0-YMM15 + MXCSR traps (zero xrstor, zero SIMD) */
+    if (__builtin_cpu_supports("avx")) {
+        struct avx_snapshot avx;
+        for (uint64_t iter = 0; iter < 1000; iter++) {
+            memset(&avx, 0, sizeof(avx));
+            avx.syscall_nr = WIN64_NtQueryPerformanceCounter;
+            avx.arg1_r10   = (uint64_t)(uintptr_t)&qpc;
+            avx.arg2_rdx   = (uint64_t)(uintptr_t)&freq;
+            avx.mxcsr_in   = (iter & 1U) ? CUSTOM_MXCSR_A : CUSTOM_MXCSR_B;
+
+            uint64_t seed = (iter + 7ULL) * 0x9E3779B97F4A7C15ULL;
+            for (int r = 0; r < 16; r++) {
+                avx.ymm_in[r][0] = seed ^ (0x1000000000000000ULL + (uint64_t)r);
+                avx.ymm_in[r][1] = (~seed) ^ (0x2000000000000000ULL + (uint64_t)r);
+                avx.ymm_in[r][2] = (seed * 3ULL) ^ (0x3000000000000000ULL + (uint64_t)r);
+                avx.ymm_in[r][3] = (~(seed * 5ULL)) ^ (0x4000000000000000ULL + (uint64_t)r);
+            }
+
+            sud_probe_stage2_avx(&avx, tls, tramp);
+            CHECK(avx.rax_out == STATUS_SUCCESS && avx.mxcsr_out == avx.mxcsr_in,
+                  "Stage 2 AVX iter=%lu status/MXCSR failed", (unsigned long)iter);
+            CHECK(tls_selector == SYSCALL_DISPATCH_FILTER_BLOCK, "Stage 2 AVX lost BLOCK");
+            for (int r = 0; r < 16; r++) {
+                for (int l = 0; l < 4; l++) {
+                    CHECK(avx.ymm_out[r][l] == avx.ymm_in[r][l],
+                          "Stage 2 AVX iter=%lu YMM%d lane%d corrupted", (unsigned long)iter, r, l);
+                }
+            }
+        }
+    }
+
+    /* 13c. Cold/unknown syscall 0x0199 through Stage 2 trampoline cleanly runs Wine fallback */
+    uint64_t magic = 0;
+    fill_pattern_snap(&snap, 999, WIN64_UNKNOWN_SYSCALL, (uint64_t)(uintptr_t)&magic, 0xCAFEBABEULL);
+    sud_probe_stage2_call(&snap, tls, tramp, &rcx_out, &r11_out);
+    CHECK(snap.rax_out == STATUS_NOT_IMPLEMENTED && magic == UNKNOWN_MAGIC_OUT,
+          "Stage 2 cold fallback 0x0199 failed (status=0x%lx magic=0x%lx)",
+          (unsigned long)snap.rax_out, (unsigned long)magic);
+    CHECK(tls_fallback_hits == 1, "Stage 2 cold fallback did not hit mock_wine_sigsys_handler");
+    CHECK(tls_selector == SYSCALL_DISPATCH_FILTER_BLOCK, "Stage 2 cold fallback lost BLOCK");
+    CHECK(rcx_out == tls->saved_rip, "Stage 2 cold fallback RCX hygiene failed");
+
+    /* 13d. Measure pure Stage 2 user-space trampoline latency (100,000 QPC calls) */
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int i = 0; i < 100000; i++) {
+        fill_pattern_snap(&snap, (uint64_t)i, WIN64_NtQueryPerformanceCounter,
+                          (uint64_t)(uintptr_t)&qpc, 0);
+        sud_probe_stage2_call(&snap, tls, tramp, &rcx_out, &r11_out);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double ns_per_call = ((double)(t1.tv_sec - t0.tv_sec) * 1e9 +
+                          (double)(t1.tv_nsec - t0.tv_nsec)) / 100000.0;
+
+    tls_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    tls->selector_ptr = NULL;
+    printf("[PASS] test_stage2_kernel_trampoline (10k GPR/XMM/DF/MXCSR + 1k AVX YMM0-15 + 0x0199 fallback; probe+tramp=%.1f ns/call)\n",
+           ns_per_call);
+}
+
 /* Fastpath-only mode for strace zero-rt_sigreturn runtime verification */
 static void run_fastpath_only(void)
 {
@@ -1369,6 +1513,7 @@ int main(int argc, char **argv)
         test_inclusive_sud_and_syscall_hook();
         test_nt_query_system_time_and_info_process();
         test_pe_ssn_auto_discovery();
+        test_stage2_kernel_trampoline();
         printf("ALL CORRECTNESS TESTS PASSED (%s mode)\n",
                g_expect_fastret ? "LD_PRELOAD fast-return" : "baseline/fallback");
     }

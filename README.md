@@ -24,22 +24,27 @@ Loaded externally via `LD_PRELOAD`, keeping custom optimization logic completely
    - Safety guards fall back cleanly on non-SUD `SIGSYS` (`SI_USER` / null `siginfo`), `rsp & 0xFFF < 16` guard-page boundaries, single-step `TF` (`0x100`), non-64-bit `CS` (WoW64), and auto-disable fast-return if Intel CET Shadow Stack (`ARCH_SHSTK_SHSTK`) is enabled.
 4. **Zero-Copy `mcontext_t` + `xrstor64` + Bare-Metal `SYSRETQ` Exit Trampoline (`src/trampoline_x86_64.S`):**
    - Entire shared library compiled with `-mgeneral-regs-only` (0 SIMD/AVX instructions emitted by GCC).
-   - Because Linux's `SIGSYS` delivery calls `fpu__clear_user_states()` before entering user space, the trampoline runs a single `xrstor64` (with `fxrstor64` fallback) straight from `mcontext_t.fpregs` to restore `x87`, `MXCSR`, `XMM0`–`XMM15`, `YMM0`–`YMM15`, and `ZMM0`–`ZMM31` with zero `memcpy`.
+   - Because Linux's `SIGSYS` delivery calls `fpu__clear_user_states()` before entering user space, the Stage 1 exit trampoline runs a single `xrstor64` (with `fxrstor64` fallback) straight from `mcontext_t.fpregs` to restore `x87`, `MXCSR`, `XMM0`–`XMM15`, `YMM0`–`YMM15`, and `ZMM0`–`ZMM31` with zero `memcpy`.
    - Loads GPRs directly from `mcontext_t.gregs[]` (offsets verified via `_Static_assert`), stages saved `RFLAGS` and return `RIP` on the target Windows stack (no Win64 red zone), flips `*selector = SYSCALL_DISPATCH_FILTER_BLOCK`, scrubs `RCX = return_RIP` and `R11 = saved_RFLAGS` (exact bare-metal AMD64 `SYSRETQ` hygiene with zero hook pointer leakage), and `ret`s directly to PE code with zero `rt_sigreturn` syscall.
+5. **Stage 2 User-Space Kernel-Arrival Trampoline (`__wine_sud_kernel_trampoline` / `__sud_kernel_trampoline`, `src/sud_trampoline_abi.h`):**
+   - Implements the Stage 2 `PR_SYS_DISPATCH_TRAMPOLINE_ON` (`3`) arrival stub directly inside `libsud_fastret.so` (zero changes to Wine's `ntdll.so`).
+   - On arrival via kernel `SYSRETQ` (zero `SIGSYS`, zero `xsave`, zero `fpu__clear_user_states()`), `XMM0`–`XMM15` / `YMM0`–`YMM15` / `ZMM0`–`ZMM31` / `MXCSR` remain live in hardware; `-mgeneral-regs-only` `sud_stage2_dispatch` services hot `Nt*` syscalls directly, restores `RFLAGS`, flips `*selector = BLOCK`, scrubs `RCX = saved_rip` and `R11 = saved_rflags`, and `ret`s straight back to PE code.
+   - Cold/unhandled syscalls synthesize a minimal `ucontext_t` (`fpregs = NULL`) and delegate transparently to Wine's registered `sigsys_handler`.
+   - Enabled via `SUD_FASTRET_STAGE2=1`; transparently falls back to Stage 1 `SIGSYS` fast-return on stock kernels returning `-EINVAL`.
 
 ## Build, Test, and Verify (Linux 5.11+ x86_64)
 
 ```bash
 make all      # Build libsud_fastret.so, bench_sud, and test_correctness (-Wall -Wextra -Werror)
-make test     # Run 12-suite correctness tests (baseline + LD_PRELOAD fast-return)
+make test     # Run 13-suite correctness tests (baseline + LD_PRELOAD fast-return)
 make verify   # Full E2E verification (ELF/disasm audit, kill-switch, stats, strace rt_sigreturn == 0)
 make bench    # Run 500,000-call NtQueryPerformanceCounter benchmark
 ```
 
 ### Runtime Verification Highlights
 
-- **Disassembly audit:** `0` `%xmm/%ymm/%zmm` instructions across all of `libsud_fastret.so` and `0` `__tls_get_addr` calls in `fast_sigsys_handler` / `sud_fast_return_trampoline`.
-- **12-test correctness suite (`tests/test_correctness.c` + `tests/probe_x86_64.S`):**
+- **Disassembly audit:** `0` `%xmm/%ymm/%zmm` instructions across all of `libsud_fastret.so` and `0` `__tls_get_addr` calls in `fast_sigsys_handler`, `sud_fast_return_trampoline`, and `__sud_kernel_trampoline`.
+- **13-test correctness suite (`tests/test_correctness.c` + `tests/probe_x86_64.S`):**
   1. `sigaction` / `__sigaction` interposition, transparent `oldact`/query, `SIG_DFL` reset, and zero signal-mask leak.
   2. 10,000 fast-returned traps preserving GPRs, `RSP`, `RFLAGS` (including `DF`), `MXCSR`, and `XMM0`–`XMM15`.
   3. Multi-syscall semantics (`0x0031`, `0x0034`, `0x0046`), `INT64_MIN` overflow-guard fallback, and 100× interleaved `0x0199` fallback persistence.
@@ -52,6 +57,7 @@ make bench    # Run 500,000-call NtQueryPerformanceCounter benchmark
   10. `PR_SYS_DISPATCH_INCLUSIVE_ON` (`2`) selector capture via both `prctl()` and `syscall(SYS_prctl, ...)`.
   11. `NtQuerySystemTime` (`0x005a`) FILETIME + `NtQueryInformationProcess` (`0x0019` classes `7`, `0x1e`, `0x1f`, length mismatch, and fallback).
   12. Synthetic minimal 64-bit PE `ntdll.dll` export scanning overriding shifted SSNs (`0x0131`, `0x0134`, `0x0146`, `0x015a`, `0x0119`).
+  13. Stage 2 `__wine_sud_kernel_trampoline` simulated `SYSRETQ` arrival (10,000 GPR/`XMM0`–`XMM15`/`DF`/`MXCSR`/`RCX`/`R11` + 1,000 256-bit AVX `YMM0`–`YMM15` + cold `0x0199` fallback + `SUD_FASTRET_STAGE2=1` stock-kernel fallback).
 - **Kernel `strace` check:** `rt_sigreturn` count drops from `1150` (baseline) to `0` (fast-return) across 1,150 fast-path traps (`1000` QPC + `50` Delay + `100` Yield).
 
 ## Benchmark (Linux 6.18.65 x86_64, 500,000 `NtQueryPerformanceCounter` calls)
@@ -65,6 +71,7 @@ make bench    # Run 500,000-call NtQueryPerformanceCounter benchmark
 
 - `SUD_FASTRET_STATS=1` — Prints SSN source (`ntdll.dll PE exports` vs `Win10/11 defaults`), trapped Windows `Nt*` syscall hit counts, and fast-return vs fallback totals on process exit.
 - `SUD_FASTRET_ENABLE=0` — Runtime kill-switch that forces all `SIGSYS` traps through Wine's original handler.
+- `SUD_FASTRET_STAGE2=1` — Attempts `PR_SYS_DISPATCH_TRAMPOLINE_ON` (`3`) kernel upgrade targeting `__wine_sud_kernel_trampoline`, falling back transparently to Stage 1 `SIGSYS` fast-return on stock kernels.
 
 ## Using with Steam / Proton
 

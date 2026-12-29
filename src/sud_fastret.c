@@ -1,6 +1,7 @@
 /* src/sud_fastret.c */
 #define _GNU_SOURCE
 #include "pe_ssn.h"
+#include "sud_trampoline_abi.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -63,6 +64,12 @@ _Static_assert(REG_RDI == 8 && REG_RSI == 9 && REG_RBP == 10 && REG_RBX == 11, "
 _Static_assert(REG_RDX == 12 && REG_RAX == 13 && REG_RCX == 14, "gregs RDX-RCX");
 _Static_assert(REG_RSP == 15 && REG_RIP == 16 && REG_EFL == 17, "gregs RSP-EFL");
 
+/* Verify Stage 2 TLS block layout assumed by __sud_kernel_trampoline */
+_Static_assert(__builtin_offsetof(struct sud_trampoline_tls, selector_ptr) == 0, "tls selector_ptr");
+_Static_assert(__builtin_offsetof(struct sud_trampoline_tls, saved_rip) == 8, "tls saved_rip");
+_Static_assert(__builtin_offsetof(struct sud_trampoline_tls, saved_rflags) == 16, "tls saved_rflags");
+_Static_assert(__builtin_offsetof(struct sud_trampoline_tls, trampoline_rip) == 24, "tls trampoline_rip");
+
 extern void sud_fast_return_trampoline(const mcontext_t *mc,
                                        uint64_t ntstatus,
                                        volatile char *selector)
@@ -111,13 +118,19 @@ static volatile bool wine_sigsegv_registered = false;
 static __thread volatile char *tls_sud_selector
     __attribute__((tls_model("initial-exec"))) = NULL;
 
+/* Per-thread Stage 2 kernel-trampoline control block (initial-exec, zero PLT) */
+__thread struct sud_trampoline_tls tls_trampoline
+    __attribute__((tls_model("initial-exec"), visibility("hidden"))) = { 0, 0, 0, 0 };
+
 /* Lock-free profiler counters for Windows Nt* syscall IDs (0x000..0x3FF) */
 #define MAX_TRACKED_SYSCALLS 1024
 static uint64_t g_syscall_hits[MAX_TRACKED_SYSCALLS];
 static uint64_t g_fastpath_hits = 0;
+static uint64_t g_stage2_hits = 0;
 static uint64_t g_fallback_hits = 0;
 static bool g_enable_stats = false;
 static bool g_enable_fastret = true;
+static bool g_try_stage2 = false;
 static uint16_t g_user_cs64 = 0x33; /* Captured dynamically in constructor */
 
 static inline bool is_valid_user_addr(const void *p, size_t len)
@@ -457,6 +470,110 @@ fallback:
     _exit(128 + SIGSYS);
 }
 
+struct sud_trampoline_tls *sud_fastret_get_trampoline_tls(void)
+{
+    if (!tls_trampoline.trampoline_rip) {
+        tls_trampoline.trampoline_rip = (uint64_t)(uintptr_t)&__sud_kernel_trampoline;
+    }
+    return &tls_trampoline;
+}
+
+/*
+ * Stage 2 C fast-path dispatcher invoked from __sud_kernel_trampoline.
+ * Compiled with -mgeneral-regs-only: zero XMM/YMM/ZMM registers touched.
+ * Returns { status, handled=1 } on fast-path hit, { 0, handled=0 } for fallback.
+ */
+__attribute__((visibility("hidden")))
+struct sud_dispatch_result sud_stage2_dispatch(uint64_t nr,
+                                               uint64_t arg1_r10,
+                                               uint64_t arg2_rdx,
+                                               uint64_t arg3_r8,
+                                               uint64_t arg4_r9,
+                                               uint64_t win_rsp)
+{
+    struct sud_dispatch_result res = { 0, 0 };
+
+    if (__builtin_expect(__atomic_load_n(&g_ssn_init_state, __ATOMIC_ACQUIRE) != 2, 0)) {
+        sud_ssn_init_once();
+    }
+
+    if (__builtin_expect(g_enable_stats && nr < MAX_TRACKED_SYSCALLS, 0)) {
+        __atomic_fetch_add(&g_syscall_hits[nr], 1, __ATOMIC_RELAXED);
+    }
+
+    if (__builtin_expect(!g_enable_fastret ||
+                         !tls_trampoline.selector_ptr ||
+                         ((win_rsp & 0xFFF) < 16) ||
+                         (tls_trampoline.saved_rflags & 0x100ULL), 0)) {
+        return res;
+    }
+
+    uint64_t ntstatus = 0;
+    if (__builtin_expect(try_emulate_hot_nt_syscall(nr, arg1_r10, arg2_rdx,
+                                                    arg3_r8, arg4_r9,
+                                                    win_rsp, &ntstatus), 1)) {
+        if (__builtin_expect(g_enable_stats, 0)) {
+            __atomic_fetch_add(&g_stage2_hits, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_fastpath_hits, 1, __ATOMIC_RELAXED);
+        }
+        res.status  = ntstatus;
+        res.handled = 1;
+    }
+    return res;
+}
+
+/*
+ * Stage 2 cold/unhandled Nt* syscall fallback: synthesize ucontext_t + siginfo_t
+ * for Wine's registered sigsys_handler and exit via sud_fast_return_trampoline
+ * (fpregs == NULL so live hardware XMM/YMM/ZMM state is preserved untouched).
+ */
+__attribute__((noreturn, visibility("hidden")))
+void sud_stage2_fallback(const greg_t *gregs)
+{
+    if (g_enable_stats) {
+        __atomic_fetch_add(&g_fallback_hits, 1, __ATOMIC_RELAXED);
+    }
+
+    if (!__atomic_load_n(&wine_handler_registered, __ATOMIC_ACQUIRE) ||
+        !tls_trampoline.selector_ptr) {
+        _exit(128 + SIGSYS);
+    }
+
+    ucontext_t uc;
+    memset(&uc, 0, sizeof(uc));
+    memcpy(uc.uc_mcontext.gregs, gregs, 18 * sizeof(greg_t));
+    uc.uc_mcontext.gregs[REG_RIP] = (greg_t)tls_trampoline.saved_rip;
+    uc.uc_mcontext.gregs[REG_RCX] = (greg_t)tls_trampoline.saved_rip;
+    uc.uc_mcontext.gregs[REG_EFL] = (greg_t)tls_trampoline.saved_rflags;
+    uc.uc_mcontext.gregs[REG_R11] = (greg_t)tls_trampoline.saved_rflags;
+    uc.uc_mcontext.fpregs = NULL;
+
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    si.si_signo     = SIGSYS;
+    si.si_code      = SYS_USER_DISPATCH;
+    si.si_call_addr = (void *)(uintptr_t)tls_trampoline.saved_rip;
+    si.si_syscall   = (int)gregs[REG_RAX];
+
+    if (wine_sigsys_act.sa_flags & SA_SIGINFO) {
+        if (wine_sigsys_act.sa_sigaction) {
+            wine_sigsys_act.sa_sigaction(SIGSYS, &si, &uc);
+        } else {
+            _exit(128 + SIGSYS);
+        }
+    } else if (wine_sigsys_act.sa_handler &&
+               wine_sigsys_act.sa_handler != SIG_DFL &&
+               wine_sigsys_act.sa_handler != SIG_IGN) {
+        wine_sigsys_act.sa_handler(SIGSYS);
+    } else {
+        _exit(128 + SIGSYS);
+    }
+
+    sud_fast_return_trampoline(&uc.uc_mcontext,
+                               (uint64_t)uc.uc_mcontext.gregs[REG_RAX],
+                               tls_trampoline.selector_ptr);
+}
+
 static void resolve_real_prctl(void)
 {
     if (!__atomic_load_n(&real_prctl, __ATOMIC_ACQUIRE)) {
@@ -488,10 +605,16 @@ static void resolve_real_sigaction(void)
 
 static inline void update_tls_sud_selector(unsigned long mode, unsigned long selector_arg)
 {
-    if (mode == PR_SYS_DISPATCH_EXCLUSIVE_ON || mode == PR_SYS_DISPATCH_INCLUSIVE_ON) {
-        tls_sud_selector = (volatile char *)(uintptr_t)selector_arg;
+    if (mode == PR_SYS_DISPATCH_EXCLUSIVE_ON ||
+        mode == PR_SYS_DISPATCH_INCLUSIVE_ON ||
+        mode == PR_SYS_DISPATCH_TRAMPOLINE_ON) {
+        volatile char *sel = (volatile char *)(uintptr_t)selector_arg;
+        tls_sud_selector              = sel;
+        tls_trampoline.selector_ptr   = sel;
+        tls_trampoline.trampoline_rip = (uint64_t)(uintptr_t)&__sud_kernel_trampoline;
     } else if (mode == PR_SYS_DISPATCH_OFF) {
-        tls_sud_selector = NULL;
+        tls_sud_selector            = NULL;
+        tls_trampoline.selector_ptr = NULL;
     }
 }
 
@@ -511,7 +634,7 @@ static bool extract_fallback_mask(const sigset_t *src, sigset_t *dst)
     return has_any;
 }
 
-/* Hook prctl() to capture Wine's per-thread SUD selector (EXCLUSIVE & INCLUSIVE) */
+/* Hook prctl() to capture Wine's per-thread SUD selector (EXCLUSIVE, INCLUSIVE, & Stage 2 TRAMPOLINE) */
 int prctl(int option, ...)
 {
     va_list ap;
@@ -523,6 +646,20 @@ int prctl(int option, ...)
     va_end(ap);
 
     resolve_real_prctl();
+
+    /* Optional Stage 2 upgrade when SUD_FASTRET_STAGE2=1 on kernels supporting PR_SYS_DISPATCH_TRAMPOLINE_ON */
+    if (option == PR_SET_SYSCALL_USER_DISPATCH && g_try_stage2 && g_enable_fastret &&
+        arg2 == PR_SYS_DISPATCH_EXCLUSIVE_ON && arg5 != 0) {
+        tls_trampoline.selector_ptr   = (volatile char *)(uintptr_t)arg5;
+        tls_trampoline.trampoline_rip = (uint64_t)(uintptr_t)&__sud_kernel_trampoline;
+        int s2_ret = real_prctl(option, PR_SYS_DISPATCH_TRAMPOLINE_ON, arg3, arg4,
+                                (unsigned long)(uintptr_t)&tls_trampoline);
+        if (s2_ret == 0) {
+            tls_sud_selector = (volatile char *)(uintptr_t)arg5;
+            return 0;
+        }
+        /* Kernel returned -EINVAL (stock kernel): transparently fall back to Stage 1 */
+    }
 
     int ret = real_prctl(option, arg2, arg3, arg4, arg5);
     if (ret == 0 && option == PR_SET_SYSCALL_USER_DISPATCH) {
@@ -545,6 +682,18 @@ long syscall(long number, ...)
     va_end(ap);
 
     resolve_real_syscall();
+
+    if (number == SYS_prctl && a1 == PR_SET_SYSCALL_USER_DISPATCH &&
+        g_try_stage2 && g_enable_fastret && a2 == PR_SYS_DISPATCH_EXCLUSIVE_ON && a5 != 0) {
+        tls_trampoline.selector_ptr   = (volatile char *)(uintptr_t)a5;
+        tls_trampoline.trampoline_rip = (uint64_t)(uintptr_t)&__sud_kernel_trampoline;
+        long s2_ret = real_syscall(SYS_prctl, a1, PR_SYS_DISPATCH_TRAMPOLINE_ON, a3, a4,
+                                   (unsigned long)(uintptr_t)&tls_trampoline, 0UL);
+        if (s2_ret == 0) {
+            tls_sud_selector = (volatile char *)(uintptr_t)a5;
+            return 0;
+        }
+    }
 
     long ret = real_syscall(number, a1, a2, a3, a4, a5, a6);
     if (ret == 0 && number == SYS_prctl && a1 == PR_SET_SYSCALL_USER_DISPATCH) {
@@ -741,6 +890,11 @@ static void sud_fastret_init(void)
         g_enable_fastret = false;
     }
 
+    const char *stage2_env = getenv("SUD_FASTRET_STAGE2");
+    if (stage2_env && stage2_env[0] == '1') {
+        g_try_stage2 = true;
+    }
+
     /*
      * On Intel CET Shadow Stack (SHSTK) processes, skipping rt_sigreturn leaves
      * the kernel's signal shadow-stack token unpopped and causes #CP on `ret`.
@@ -778,6 +932,7 @@ static void sud_fastret_fini(void)
         return;
     }
     uint64_t fp = __atomic_load_n(&g_fastpath_hits, __ATOMIC_RELAXED);
+    uint64_t s2 = __atomic_load_n(&g_stage2_hits, __ATOMIC_RELAXED);
     uint64_t fb = __atomic_load_n(&g_fallback_hits, __ATOMIC_RELAXED);
     if (fp == 0 && fb == 0) {
         return;
@@ -787,6 +942,9 @@ static void sud_fastret_fini(void)
     fprintf(stderr, "[libsud_fastret] SSN Source                    : %s\n",
             g_ssn_table.discovered_from_pe ? "ntdll.dll PE exports" : "Win10/11 defaults");
     fprintf(stderr, "[libsud_fastret] Fast-Return Hits (0 sigreturn): %lu\n", (unsigned long)fp);
+    if (s2 > 0) {
+        fprintf(stderr, "[libsud_fastret]   of which Stage 2 Trampoline : %lu\n", (unsigned long)s2);
+    }
     fprintf(stderr, "[libsud_fastret] Wine Fallback Hits            : %lu\n", (unsigned long)fb);
     fprintf(stderr, "[libsud_fastret] Top Trapped Windows Syscall IDs:\n");
     for (int id = 0; id < MAX_TRACKED_SYSCALLS; id++) {

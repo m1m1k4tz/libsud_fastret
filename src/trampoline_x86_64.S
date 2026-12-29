@@ -143,4 +143,117 @@ sud_safe_access_fault:
     ret
 .size sud_safe_access_fault, .-sud_safe_access_fault
 
+/*
+ * Stage 2 User-Space Kernel-Arrival Trampoline (PR_SYS_DISPATCH_TRAMPOLINE_ON)
+ * Exported as both `__sud_kernel_trampoline` and `__wine_sud_kernel_trampoline`.
+ *
+ * Arrival contract from Stage 2 kernel SYSRETQ:
+ *   - Zero kernel SIGSYS delivery, zero xsave, zero fpu__clear_user_states()
+ *     (XMM0-XMM15, YMM0-YMM15, ZMM0-ZMM31, MXCSR, x87 remain live in hardware)
+ *   - RAX = Windows Nt* syscall ID
+ *   - R10, RDX, R8, R9 + [RSP + 0x28...] = exact Win64 syscall arguments
+ *   - RSP = exact PE stack at `syscall`
+ *   - tls_trampoline.selector_ptr (+0) = Wine's selector (cleared to ALLOW by kernel)
+ *   - tls_trampoline.saved_rip    (+8) = exact PE return address (syscall + 2)
+ *   - tls_trampoline.saved_rflags (+16) = exact PE saved RFLAGS
+ */
+.globl __sud_kernel_trampoline
+.type __sud_kernel_trampoline, @function
+.globl __wine_sud_kernel_trampoline
+.type __wine_sud_kernel_trampoline, @function
+__sud_kernel_trampoline:
+__wine_sud_kernel_trampoline:
+    cld                                 /* SysV C ABI requires DF=0; saved_rflags holds caller DF */
+    mov r11, rsp                        /* r11 = exact win_rsp before any pushes */
+    push rbp                            /* [r11 - 8]  = saved RBP */
+    mov rbp, rsp                        /* rbp = r11 - 8; exact win_rsp = rbp + 8 */
+    push rdi                            /* [rbp - 8]  = saved RDI */
+    push rsi                            /* [rbp - 16] = saved RSI */
+    push rdx                            /* [rbp - 24] = saved RDX */
+    push r8                             /* [rbp - 32] = saved R8  */
+    push r9                             /* [rbp - 40] = saved R9  */
+    push r10                            /* [rbp - 48] = saved R10 */
+    push rax                            /* [rbp - 56] = saved RAX (syscall nr) */
+    and rsp, -16                        /* 16-byte align RSP for SysV C call */
+
+    /* sud_stage2_dispatch(nr, arg1_r10, arg2_rdx, arg3_r8, arg4_r9, win_rsp) */
+    mov rdi, rax                        /* arg1: nr */
+    mov rsi, r10                        /* arg2: arg1_r10 */
+    /* rdx already holds arg2_rdx */
+    mov rcx, r8                         /* arg4: arg3_r8 */
+    mov r8,  r9                         /* arg5: arg4_r9 */
+    mov r9,  r11                        /* arg6: exact win_rsp */
+    call sud_stage2_dispatch            /* Returns RAX = ntstatus, RDX = handled (1 or 0) */
+
+    test rdx, rdx
+    jz .Lstage2_fallback
+
+    /* Load &tls_trampoline into RCX via initial-exec TLS (0 PLT calls) */
+    mov r11, qword ptr [rip + tls_trampoline@GOTTPOFF]
+    mov rcx, qword ptr fs:[0]
+    add rcx, r11
+
+    /* Restore all caller GPRs (RBX, R12-R15 preserved by SysV C ABI; -mgeneral-regs-only preserves SIMD) */
+    mov rdi, qword ptr [rbp - 8]
+    mov rsi, qword ptr [rbp - 16]
+    mov rdx, qword ptr [rbp - 24]
+    mov r8,  qword ptr [rbp - 32]
+    mov r9,  qword ptr [rbp - 40]
+    mov r10, qword ptr [rbp - 48]
+    mov rsp, rbp
+    pop rbp                             /* RSP is now exact win_rsp */
+
+    /* Stage saved_rip and saved_rflags on target Windows stack (no Win64 red zone) */
+    mov r11, qword ptr [rcx + 8]        /* tls_trampoline.saved_rip */
+    mov qword ptr [rsp - 8], r11        /* [win_rsp - 8]  = saved_rip */
+    mov r11, qword ptr [rcx + 16]       /* tls_trampoline.saved_rflags (kept in R11 for SYSRETQ) */
+    mov qword ptr [rsp - 16], r11       /* [win_rsp - 16] = saved_rflags */
+    mov rcx, qword ptr [rcx + 0]        /* tls_trampoline.selector_ptr */
+    sub rsp, 16                         /* RSP -> [saved_rflags, saved_rip] */
+
+    popfq                               /* Restore RFLAGS; RSP -> [win_rsp - 8] */
+    mov byte ptr [rcx], 1               /* *selector = SYSCALL_DISPATCH_FILTER_BLOCK */
+    mov rcx, qword ptr [rsp]            /* SYSRETQ hygiene: RCX = saved_rip */
+    ret                                 /* Pops saved_rip; RSP == exact win_rsp */
+
+.Lstage2_fallback:
+    /*
+     * Cold/unhandled Nt* syscall: pack Linux gregs[0..17] layout on aligned stack
+     * and delegate to sud_stage2_fallback(greg_t *gregs), which invokes Wine's
+     * registered sigsys_handler and fast-returns without rt_sigreturn.
+     */
+    sub rsp, 144                        /* 18 * 8 = 144 bytes (stays 16-byte aligned) */
+    mov rax, qword ptr [rbp - 32]
+    mov qword ptr [rsp + 0],   rax      /* REG_R8  */
+    mov rax, qword ptr [rbp - 40]
+    mov qword ptr [rsp + 8],   rax      /* REG_R9  */
+    mov rax, qword ptr [rbp - 48]
+    mov qword ptr [rsp + 16],  rax      /* REG_R10 */
+    mov qword ptr [rsp + 24],  0        /* REG_R11 (filled from saved_rflags in C) */
+    mov qword ptr [rsp + 32],  r12      /* REG_R12 */
+    mov qword ptr [rsp + 40],  r13      /* REG_R13 */
+    mov qword ptr [rsp + 48],  r14      /* REG_R14 */
+    mov qword ptr [rsp + 56],  r15      /* REG_R15 */
+    mov rax, qword ptr [rbp - 8]
+    mov qword ptr [rsp + 64],  rax      /* REG_RDI */
+    mov rax, qword ptr [rbp - 16]
+    mov qword ptr [rsp + 72],  rax      /* REG_RSI */
+    mov rax, qword ptr [rbp + 0]
+    mov qword ptr [rsp + 80],  rax      /* REG_RBP */
+    mov qword ptr [rsp + 88],  rbx      /* REG_RBX */
+    mov rax, qword ptr [rbp - 24]
+    mov qword ptr [rsp + 96],  rax      /* REG_RDX */
+    mov rax, qword ptr [rbp - 56]
+    mov qword ptr [rsp + 104], rax      /* REG_RAX (original syscall nr) */
+    mov qword ptr [rsp + 112], 0        /* REG_RCX (filled from saved_rip in C) */
+    lea rax, [rbp + 8]
+    mov qword ptr [rsp + 120], rax      /* REG_RSP (exact win_rsp) */
+    mov qword ptr [rsp + 128], 0        /* REG_RIP (filled from saved_rip in C) */
+    mov qword ptr [rsp + 136], 0        /* REG_EFL (filled from saved_rflags in C) */
+
+    mov rdi, rsp                        /* arg1: greg_t *gregs */
+    call sud_stage2_fallback            /* noreturn */
+.size __sud_kernel_trampoline, .-__sud_kernel_trampoline
+.size __wine_sud_kernel_trampoline, .-__wine_sud_kernel_trampoline
+
 .section .note.GNU-stack,"",@progbits
