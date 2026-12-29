@@ -1017,16 +1017,6 @@ static void test_fault_safe_bad_pointers(void)
     sud_probe_syscall(&snap, g_pe_stub);
     CHECK(snap.rax_out == STATUS_ACCESS_VIOLATION, "Delay(PROT_NONE) got 0x%lx", (unsigned long)snap.rax_out);
 
-    /* 9d. NtQueryInformationProcess with PROT_NONE output buffer and bad ReturnLength */
-    uint64_t st1 = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
-                                   (uint64_t)-1, 7U, prot_none_page, 8U, NULL);
-    CHECK(st1 == STATUS_ACCESS_VIOLATION, "NtQIP(PROT_NONE buf) got 0x%lx", (unsigned long)st1);
-
-    uint64_t debug_port = 0x1234ULL;
-    uint64_t st2 = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
-                                   (uint64_t)-1, 7U, &debug_port, 8U, (uint32_t *)prot_none_page);
-    CHECK(st2 == STATUS_ACCESS_VIOLATION, "NtQIP(PROT_NONE ret_len) got 0x%lx", (unsigned long)st2);
-
     CHECK(tls_selector == SYSCALL_DISPATCH_FILTER_BLOCK, "lost BLOCK after fault-safe tests");
     tls_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
     CHECK(tls_fallback_hits == 0, "fault-safe tests saw %lu unexpected fallbacks",
@@ -1101,7 +1091,7 @@ static void test_inclusive_sud_and_syscall_hook(void)
     printf("[PASS] test_inclusive_sud_and_syscall_hook (PR_SYS_DISPATCH_INCLUSIVE_ON via prctl & syscall())\n");
 }
 
-/* Test 11: NtQuerySystemTime (0x005a) + NtQueryInformationProcess (0x0019: classes 7, 0x1e, 0x1f) */
+/* Test 11: NtQuerySystemTime (0x005a) fast-path + NtQueryInformationProcess (0x0019) strict delegation */
 static void test_nt_query_system_time_and_info_process(void)
 {
     enable_thread_sud();
@@ -1133,61 +1123,61 @@ static void test_nt_query_system_time_and_info_process(void)
           "NtQuerySystemTime out of FILETIME range (got %lu, expected [%lu, %lu])",
           (unsigned long)ft, (unsigned long)ft_min, (unsigned long)ft_max);
 
-    /* 11b. NtQueryInformationProcess hot anti-debug classes */
+    if (g_expect_fastret) {
+        CHECK(tls_fallback_hits == 0,
+              "hot NtQuerySystemTime saw %lu unexpected fallbacks",
+              (unsigned long)tls_fallback_hits);
+    }
+
+    /*
+     * 11b. NtQueryInformationProcess MUST ALWAYS delegate to Wine/kernel truth
+     * (including debugger-query classes 7, 0x1e, 0x1f) — never fabricated in user space.
+     */
     tls_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+    uint64_t fb_before = tls_fallback_hits;
 
     uint64_t dbg_port = 0xDEADBEEFCAFEBABEULL;
     uint32_t ret_len = 0xFFFFFFFFU;
     uint64_t st = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
                                   (uint64_t)-1, 7U, &dbg_port, 8U, &ret_len);
-    CHECK(st == STATUS_SUCCESS && dbg_port == 0ULL && ret_len == 8U,
-          "ProcessDebugPort failed (st=0x%lx port=0x%lx len=%u)",
-          (unsigned long)st, (unsigned long)dbg_port, ret_len);
+    CHECK(st == STATUS_SUCCESS && dbg_port == 0ULL && ret_len == 8U &&
+          tls_fallback_hits == fb_before + 1,
+          "ProcessDebugPort did not delegate cleanly to Wine (st=0x%lx fb=%lu)",
+          (unsigned long)st, (unsigned long)(tls_fallback_hits - fb_before));
 
     uint64_t dbg_obj = 0xCAFEBABE12345678ULL;
     ret_len = 0xFFFFFFFFU;
     st = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
                          (uint64_t)-1, 0x1eU, &dbg_obj, 8U, &ret_len);
-    CHECK(st == STATUS_PORT_NOT_SET && dbg_obj == 0ULL && ret_len == 8U,
-          "ProcessDebugObjectHandle failed (st=0x%lx obj=0x%lx len=%u)",
-          (unsigned long)st, (unsigned long)dbg_obj, ret_len);
+    CHECK(st == STATUS_PORT_NOT_SET && dbg_obj == 0ULL && ret_len == 8U &&
+          tls_fallback_hits == fb_before + 2,
+          "ProcessDebugObjectHandle did not delegate cleanly to Wine (st=0x%lx fb=%lu)",
+          (unsigned long)st, (unsigned long)(tls_fallback_hits - fb_before));
 
     uint32_t dbg_flags = 0U;
     ret_len = 0xFFFFFFFFU;
     st = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
                          (uint64_t)-1, 0x1fU, &dbg_flags, 4U, &ret_len);
-    CHECK(st == STATUS_SUCCESS && dbg_flags == 1U && ret_len == 4U,
-          "ProcessDebugFlags failed (st=0x%lx flags=%u len=%u)",
-          (unsigned long)st, dbg_flags, ret_len);
+    CHECK(st == STATUS_SUCCESS && dbg_flags == 1U && ret_len == 4U &&
+          tls_fallback_hits == fb_before + 3,
+          "ProcessDebugFlags did not delegate cleanly to Wine (st=0x%lx fb=%lu)",
+          (unsigned long)st, (unsigned long)(tls_fallback_hits - fb_before));
 
-    /* Length mismatch -> STATUS_INFO_LENGTH_MISMATCH */
-    st = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
-                         (uint64_t)-1, 7U, &dbg_port, 4U, NULL);
-    CHECK(st == STATUS_INFO_LENGTH_MISMATCH, "ProcessDebugPort bad len got 0x%lx", (unsigned long)st);
-
-    if (g_expect_fastret) {
-        CHECK(tls_fallback_hits == 0,
-              "hot NtQuerySystemTime/NtQIP classes saw %lu unexpected fallbacks",
-              (unsigned long)tls_fallback_hits);
-    }
-
-    /* Non-current handle & unhandled class MUST fall back cleanly to Wine */
-    uint64_t fb_before = tls_fallback_hits;
     st = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
                          0x1234ULL, 7U, &dbg_port, 8U, NULL);
-    CHECK(st == STATUS_NOT_IMPLEMENTED && tls_fallback_hits == fb_before + 1,
+    CHECK(st == STATUS_NOT_IMPLEMENTED && tls_fallback_hits == fb_before + 4,
           "non-current handle NtQIP did not fall back");
 
     st = sud_probe_ntqip(g_pe_stub, WIN64_NtQueryInformationProcess,
                          (uint64_t)-1, 0U, &dbg_port, 8U, NULL);
-    CHECK(st == STATUS_NOT_IMPLEMENTED && tls_fallback_hits == fb_before + 2,
+    CHECK(st == STATUS_NOT_IMPLEMENTED && tls_fallback_hits == fb_before + 5,
           "unhandled class NtQIP did not fall back");
 
-    CHECK(tls_selector == SYSCALL_DISPATCH_FILTER_BLOCK, "lost BLOCK after NtQIP fallback");
+    CHECK(tls_selector == SYSCALL_DISPATCH_FILTER_BLOCK, "lost BLOCK after NtQIP delegation");
     tls_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
 
     disable_thread_sud();
-    printf("[PASS] test_nt_query_system_time_and_info_process (0x005a FILETIME + 0x0019 classes 7/0x1e/0x1f + fallback)\n");
+    printf("[PASS] test_nt_query_system_time_and_info_process (0x005a FILETIME fast-path + 0x0019 strict Wine delegation)\n");
 }
 
 static void wr_u16(uint8_t *p, uint16_t v) { memcpy(p, &v, sizeof(v)); }
@@ -1211,7 +1201,7 @@ static void test_pe_ssn_auto_discovery(void)
      * Build a minimal valid 64-bit PE32+ image in memory (4096 bytes):
      *   0x000: DOS header ("MZ", e_lfanew = 0x80)
      *   0x080: NT Headers (PE\0\0, Machine=0x8664, Magic=0x020B, SizeOfImage=0x1000, ExportRVA=0x200)
-     *   0x200: IMAGE_EXPORT_DIRECTORY (5 named exports)
+     *   0x200: IMAGE_EXPORT_DIRECTORY (5 named exports; NtQueryInformationProcess must be ignored)
      *   0x240: AddressOfFunctions[5]
      *   0x260: AddressOfNames[5]
      *   0x280: AddressOfNameOrdinals[5]
@@ -1278,7 +1268,7 @@ static void test_pe_ssn_auto_discovery(void)
     tls_fallback_hits = 0;
     tls_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
 
-    /* Fire shifted SSNs and verify all hit the fast path with 0 fallbacks */
+    /* Fire shifted pure timing/scheduling SSNs and verify all fast-return with 0 fallbacks */
     int64_t qpc = 0, freq = 0;
     struct reg_snapshot snap;
     fill_pattern_snap(&snap, 1, 0x0131ULL, (uint64_t)(uintptr_t)&qpc, (uint64_t)(uintptr_t)&freq);
@@ -1292,24 +1282,27 @@ static void test_pe_ssn_auto_discovery(void)
     CHECK(snap.rax_out == STATUS_SUCCESS && ft > 130000000000000000ULL,
           "shifted NtQuerySystemTime (0x015a) failed");
 
-    uint32_t dbg_flags = 0U, ret_len = 0U;
-    uint64_t qip_st = sud_probe_ntqip(g_pe_stub, 0x0119ULL, (uint64_t)-1, 0x1fU,
-                                      &dbg_flags, 4U, &ret_len);
-    CHECK(qip_st == STATUS_SUCCESS && dbg_flags == 1U && ret_len == 4U,
-          "shifted NtQueryInformationProcess (0x0119) failed");
-
     fill_pattern_snap(&snap, 3, 0x0146ULL, 0, 0);
     sud_probe_syscall(&snap, g_pe_stub);
     CHECK(snap.rax_out == STATUS_SUCCESS, "shifted NtYieldExecution (0x0146) failed");
 
-    tls_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
     CHECK(tls_fallback_hits == 0,
-          "shifted PE SSNs fell back %lu times instead of fast-returning",
+          "shifted timing PE SSNs fell back %lu times instead of fast-returning",
           (unsigned long)tls_fallback_hits);
+
+    /* Shifted NtQueryInformationProcess (0x0119) MUST NOT be intercepted even when exported */
+    uint32_t dbg_flags = 0U, ret_len = 0U;
+    uint64_t qip_st = sud_probe_ntqip(g_pe_stub, 0x0119ULL, (uint64_t)-1, 0x1fU,
+                                      &dbg_flags, 4U, &ret_len);
+    CHECK(qip_st == STATUS_NOT_IMPLEMENTED && tls_fallback_hits == 1,
+          "shifted NtQueryInformationProcess (0x0119) unexpectedly fast-pathed (st=0x%lx fb=%lu)",
+          (unsigned long)qip_st, (unsigned long)tls_fallback_hits);
+
+    tls_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
 
     disable_thread_sud();
     reset_ssn();
-    printf("[PASS] test_pe_ssn_auto_discovery (in-memory PE64 ntdll.dll shifted SSNs 0x0131/0x015a/0x0119/0x0146)\n");
+    printf("[PASS] test_pe_ssn_auto_discovery (in-memory PE64 ntdll.dll shifted SSNs 0x0131/0x015a/0x0146 + 0x0119 ignored)\n");
 }
 
 /* Test 13: Stage 2 __wine_sud_kernel_trampoline (zero-SIGSYS, zero-xsave, zero-rt_sigreturn) */

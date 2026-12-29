@@ -49,14 +49,7 @@
 
 /* Windows NTSTATUS codes */
 #define NTSTATUS_SUCCESS              0x00000000ULL
-#define NTSTATUS_INFO_LENGTH_MISMATCH 0xC0000004ULL
 #define NTSTATUS_ACCESS_VIOLATION     0xC0000005ULL
-#define NTSTATUS_PORT_NOT_SET         0xC0000353ULL
-
-/* NtQueryInformationProcess hot anti-debug classes */
-#define WIN64_ProcessDebugPort         7U
-#define WIN64_ProcessDebugObjectHandle 0x1eU
-#define WIN64_ProcessDebugFlags        0x1fU
 
 /* Verify Linux x86-64 mcontext_t layout assumed by src/trampoline_x86_64.S */
 _Static_assert(sizeof(greg_t) == 8, "greg_t must be 8 bytes");
@@ -86,11 +79,9 @@ extern void sud_fast_return_trampoline(const mcontext_t *mc,
 extern int sud_safe_read_u16(const void *ptr, uint16_t *out);
 extern int sud_safe_read_u64(const void *ptr, uint64_t *out);
 extern int sud_safe_write_u64(void *ptr, uint64_t val);
-extern int sud_safe_write_u32(void *ptr, uint32_t val);
 extern const char sud_safe_r16_insn[];
 extern const char sud_safe_r64_insn[];
 extern const char sud_safe_w64_insn[];
-extern const char sud_safe_w32_insn[];
 extern const char sud_safe_access_fault[];
 extern void sud_save_fpu_state(void *buf64, uint64_t xcr0_mask);
 
@@ -179,24 +170,15 @@ static inline bool safe_write_u64(void *ptr, uint64_t val)
     return sud_safe_write_u64(ptr, val) != 0;
 }
 
-static inline bool safe_write_u32(void *ptr, uint32_t val)
-{
-    if (__builtin_expect(!is_valid_user_addr(ptr, sizeof(uint32_t)), 0)) {
-        return false;
-    }
-    return sud_safe_write_u32(ptr, val) != 0;
-}
-
 /*
- * Direct User-Space Fast-Path Evaluator
+ * Direct User-Space Fast-Path Evaluator (pure timing/scheduling syscalls only).
+ * All security-, process-, and debugger-observability syscalls (including
+ * NtQueryInformationProcess) always delegate cleanly to Wine/kernel truth.
  * Returns true if handled (writes NTSTATUS to *out_status), false to fallback to Wine.
  */
 static inline bool try_emulate_hot_nt_syscall(uint64_t nr,
                                               uint64_t arg1_r10,
                                               uint64_t arg2_rdx,
-                                              uint64_t arg3_r8,
-                                              uint64_t arg4_r9,
-                                              uint64_t win_rsp,
                                               uint64_t *out_status)
 {
     if (nr == g_ssn_table.nt_query_performance_counter) {
@@ -282,86 +264,6 @@ static inline bool try_emulate_hot_nt_syscall(uint64_t nr,
         return true;
     }
 
-    if (nr == g_ssn_table.nt_query_information_process) {
-        /*
-         * NTSTATUS NtQueryInformationProcess(
-         *   HANDLE ProcessHandle (R10),
-         *   PROCESSINFOCLASS ProcessInformationClass (RDX),
-         *   PVOID ProcessInformation (R8),
-         *   ULONG ProcessInformationLength (R9),
-         *   PULONG ReturnLength ([win_rsp + 0x28]))
-         */
-        if (arg1_r10 != (uint64_t)-1) {
-            return false; /* Only fast-path NtCurrentProcess() */
-        }
-
-        uint32_t info_class = (uint32_t)arg2_rdx;
-        void *info_buf      = (void *)arg3_r8;
-        uint32_t info_len   = (uint32_t)arg4_r9;
-
-        if (info_class != WIN64_ProcessDebugPort &&
-            info_class != WIN64_ProcessDebugObjectHandle &&
-            info_class != WIN64_ProcessDebugFlags) {
-            return false;
-        }
-
-        uint64_t ret_len_addr = 0;
-        if (!safe_read_u64((const void *)(uintptr_t)(win_rsp + 0x28ULL), &ret_len_addr)) {
-            *out_status = NTSTATUS_ACCESS_VIOLATION;
-            return true;
-        }
-
-        if (info_class == WIN64_ProcessDebugPort) {
-            if (info_len != 8U) {
-                *out_status = NTSTATUS_INFO_LENGTH_MISMATCH;
-                return true;
-            }
-            if (!safe_write_u64(info_buf, 0ULL)) {
-                *out_status = NTSTATUS_ACCESS_VIOLATION;
-                return true;
-            }
-            if (ret_len_addr && !safe_write_u32((void *)(uintptr_t)ret_len_addr, 8U)) {
-                *out_status = NTSTATUS_ACCESS_VIOLATION;
-                return true;
-            }
-            *out_status = NTSTATUS_SUCCESS;
-            return true;
-        }
-
-        if (info_class == WIN64_ProcessDebugObjectHandle) {
-            if (info_len != 8U) {
-                *out_status = NTSTATUS_INFO_LENGTH_MISMATCH;
-                return true;
-            }
-            if (!safe_write_u64(info_buf, 0ULL)) {
-                *out_status = NTSTATUS_ACCESS_VIOLATION;
-                return true;
-            }
-            if (ret_len_addr && !safe_write_u32((void *)(uintptr_t)ret_len_addr, 8U)) {
-                *out_status = NTSTATUS_ACCESS_VIOLATION;
-                return true;
-            }
-            *out_status = NTSTATUS_PORT_NOT_SET;
-            return true;
-        }
-
-        /* WIN64_ProcessDebugFlags (0x1f): 1 = NoDebugInherit (not being debugged) */
-        if (info_len != 4U) {
-            *out_status = NTSTATUS_INFO_LENGTH_MISMATCH;
-            return true;
-        }
-        if (!safe_write_u32(info_buf, 1U)) {
-            *out_status = NTSTATUS_ACCESS_VIOLATION;
-            return true;
-        }
-        if (ret_len_addr && !safe_write_u32((void *)(uintptr_t)ret_len_addr, 4U)) {
-            *out_status = NTSTATUS_ACCESS_VIOLATION;
-            return true;
-        }
-        *out_status = NTSTATUS_SUCCESS;
-        return true;
-    }
-
     return false;
 }
 
@@ -372,8 +274,7 @@ static void fast_sigsegv_handler(int sig, siginfo_t *info, void *ucontext_void)
         uintptr_t fault_rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
         if (fault_rip == (uintptr_t)sud_safe_r16_insn ||
             fault_rip == (uintptr_t)sud_safe_r64_insn ||
-            fault_rip == (uintptr_t)sud_safe_w64_insn ||
-            fault_rip == (uintptr_t)sud_safe_w32_insn) {
+            fault_rip == (uintptr_t)sud_safe_w64_insn) {
             uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)sud_safe_access_fault;
             return;
         }
@@ -466,9 +367,6 @@ static void fast_sigsys_handler(int sig, siginfo_t *info, void *ucontext_void)
     if (__builtin_expect(try_emulate_hot_nt_syscall(nr,
                                                     (uint64_t)gregs[REG_R10],
                                                     (uint64_t)gregs[REG_RDX],
-                                                    (uint64_t)gregs[REG_R8],
-                                                    (uint64_t)gregs[REG_R9],
-                                                    rsp,
                                                     &ntstatus), 1)) {
         if (__builtin_expect(g_enable_stats, 0)) {
             __atomic_fetch_add(&g_fastpath_hits, 1, __ATOMIC_RELAXED);
@@ -523,6 +421,10 @@ struct sud_dispatch_result sud_stage2_dispatch(uint64_t nr,
                                                uint64_t arg4_r9,
                                                uint64_t win_rsp)
 {
+    (void)arg3_r8;
+    (void)arg4_r9;
+    (void)win_rsp;
+
     struct sud_dispatch_result res = { 0, 0 };
 
     if (__builtin_expect(__atomic_load_n(&g_ssn_init_state, __ATOMIC_ACQUIRE) != 2, 0)) {
@@ -547,8 +449,7 @@ struct sud_dispatch_result sud_stage2_dispatch(uint64_t nr,
 
     uint64_t ntstatus = 0;
     if (__builtin_expect(try_emulate_hot_nt_syscall(nr, arg1_r10, arg2_rdx,
-                                                    arg3_r8, arg4_r9,
-                                                    win_rsp, &ntstatus), 1)) {
+                                                    &ntstatus), 1)) {
         if (__builtin_expect(g_enable_stats, 0)) {
             __atomic_fetch_add(&g_stage2_hits, 1, __ATOMIC_RELAXED);
             __atomic_fetch_add(&g_fastpath_hits, 1, __ATOMIC_RELAXED);

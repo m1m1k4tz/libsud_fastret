@@ -11,7 +11,6 @@ struct sud_ssn_table g_ssn_table = {
     .nt_delay_execution           = DEFAULT_SSN_NtDelayExecution,
     .nt_yield_execution           = DEFAULT_SSN_NtYieldExecution,
     .nt_query_system_time         = DEFAULT_SSN_NtQuerySystemTime,
-    .nt_query_information_process = DEFAULT_SSN_NtQueryInformationProcess,
     .discovered_from_pe           = false,
 };
 
@@ -175,7 +174,6 @@ bool sud_ssn_parse_pe_image(const uint8_t *base, size_t max_size, struct sud_ssn
         .nt_delay_execution           = DEFAULT_SSN_NtDelayExecution,
         .nt_yield_execution           = DEFAULT_SSN_NtYieldExecution,
         .nt_query_system_time         = DEFAULT_SSN_NtQuerySystemTime,
-        .nt_query_information_process = DEFAULT_SSN_NtQueryInformationProcess,
         .discovered_from_pe           = false,
     };
 
@@ -200,8 +198,6 @@ bool sud_ssn_parse_pe_image(const uint8_t *base, size_t max_size, struct sud_ssn
             slot = &parsed.nt_yield_execution;
         } else if (pe_name_eq(name, max_nlen, "NtQuerySystemTime", 17)) {
             slot = &parsed.nt_query_system_time;
-        } else if (pe_name_eq(name, max_nlen, "NtQueryInformationProcess", 25)) {
-            slot = &parsed.nt_query_information_process;
         } else {
             continue;
         }
@@ -400,7 +396,6 @@ void sud_fastret_reset_default_ssn(void)
     g_ssn_table.nt_delay_execution           = DEFAULT_SSN_NtDelayExecution;
     g_ssn_table.nt_yield_execution           = DEFAULT_SSN_NtYieldExecution;
     g_ssn_table.nt_query_system_time         = DEFAULT_SSN_NtQuerySystemTime;
-    g_ssn_table.nt_query_information_process = DEFAULT_SSN_NtQueryInformationProcess;
     g_ssn_table.discovered_from_pe           = false;
     __atomic_store_n(&g_ssn_init_state, 2, __ATOMIC_RELEASE);
 }

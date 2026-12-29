@@ -373,20 +373,16 @@ static void test_kernel_pointer_rejection_all_syscalls(void)
 			ok = false;
 		if (win64_syscall5(SSN_NtDelayExecution, 0, kp, 0, 0, 0) != NTSTATUS_ACCESS_VIOLATION)
 			ok = false;
-		if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1, 7, kp, 8, 0) != NTSTATUS_ACCESS_VIOLATION)
-			ok = false;
-		if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1, 7, (uintptr_t)&valid_u64, 8, kp) != NTSTATUS_ACCESS_VIOLATION)
-			ok = false;
 	}
 	disable_sud();
 
 	if (ok && tls_fb_hits == 0)
-		PASS(name, " (24 kernel-pointer probes returned 0xC0000005 with 0 crashes)");
+		PASS(name, " (16 kernel-pointer probes returned 0xC0000005 with 0 crashes)");
 	else
 		FAIL(name, "kernel pointer check failed (ok=%d fb=%lu)", ok, (unsigned long)tls_fb_hits);
 }
 
-/* 4. Page-straddling, PROT_READ, PROT_NONE, & NULL faults across all 4 pointer-taking Nt* syscalls */
+/* 4. Page-straddling, PROT_READ, PROT_NONE, & NULL faults across all 3 pointer-taking hot Nt* syscalls */
 static void test_fault_safe_page_straddle_and_prot(void)
 {
 	const char *name = "test_fault_safe_page_straddle_and_prot";
@@ -428,29 +424,23 @@ static void test_fault_safe_page_straddle_and_prot(void)
 	if (win64_syscall5(SSN_NtDelayExecution, 0, (uintptr_t)none_pg, 0, 0, 0) != NTSTATUS_ACCESS_VIOLATION) ok = false;
 	if (win64_syscall5(SSN_NtDelayExecution, 0, 0xdeadbeefULL, 0, 0, 0) != NTSTATUS_ACCESS_VIOLATION) ok = false;
 
-	/* QueryInformationProcess: RO info_buf, straddle info_buf, RO ReturnLength */
-	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1, 7, (uintptr_t)ro_ptr, 8, 0) != NTSTATUS_ACCESS_VIOLATION) ok = false;
-	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1, 7, (uintptr_t)straddle_ro, 8, 0) != NTSTATUS_ACCESS_VIOLATION) ok = false;
-	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1, 7, (uintptr_t)&valid_u64, 8, (uintptr_t)ro_ptr) != NTSTATUS_ACCESS_VIOLATION) ok = false;
-	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1, 0x1f, (uintptr_t)&valid_u64, 4, (uintptr_t)ro_ptr) != NTSTATUS_ACCESS_VIOLATION) ok = false;
-
 	disable_sud();
 	munmap(two, 8192);
 	munmap(none_pg, 4096);
 
 	if (ok && tls_fb_hits == 0)
-		PASS(name, " (13 NULL/RO/NONE/page-straddling cases returned 0xC0000005 cleanly)");
+		PASS(name, " (9 NULL/RO/NONE/page-straddling cases returned 0xC0000005 cleanly)");
 	else
 		FAIL(name, "fault-safe check failed (ok=%d fb=%lu)", ok, (unsigned long)tls_fb_hits);
 }
 
-/* 5. NtQueryInformationProcess handle/class/length/dirty-high32 boundary audit */
+/* 5. NtQueryInformationProcess MUST NEVER be fast-pathed (strict anti-cheat & debugger observability) */
 static void test_nt_query_info_process_boundaries(void)
 {
 	const char *name = "test_nt_query_info_process_boundaries";
 	uint64_t out64 = 0xdeadbeefULL;
 	uint32_t out32 = 0xdeadbeefU;
-	uint32_t retlen = 0;
+	uint32_t retlen = 0x55555555U;
 	bool ok = true;
 
 	install_mock_wine_sigsys(false);
@@ -460,59 +450,44 @@ static void test_nt_query_info_process_boundaries(void)
 	}
 
 	tls_fb_hits = 0;
-	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
 
-	/* Non-NtCurrentProcess handles MUST fall back to Wine */
+	/* Non-NtCurrentProcess handles MUST delegate to Wine */
 	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
 	if (win64_syscall5(SSN_NtQueryInformationProcess, 0, 7, (uintptr_t)&out64, 8, 0) != NTSTATUS_WINE_FALLBACK_MARKER) ok = false;
 	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
 	if (win64_syscall5(SSN_NtQueryInformationProcess, 0x1234, 7, (uintptr_t)&out64, 8, 0) != NTSTATUS_WINE_FALLBACK_MARKER) ok = false;
 	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
 	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-2, 0x1f, (uintptr_t)&out32, 4, 0) != NTSTATUS_WINE_FALLBACK_MARKER) ok = false;
-	if (tls_fb_hits != 3) ok = false;
 
-	/* Unknown classes MUST fall back to Wine */
+	/* Unknown classes MUST delegate to Wine */
 	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
 	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1, 0, (uintptr_t)&out64, 8, 0) != NTSTATUS_WINE_FALLBACK_MARKER) ok = false;
 	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
 	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1, 0x20, (uintptr_t)&out64, 8, 0) != NTSTATUS_WINE_FALLBACK_MARKER) ok = false;
-	if (tls_fb_hits != 5) ok = false;
 
-	/* Length mismatch with NULL buffer MUST return INFO_LENGTH_MISMATCH before touching buffer */
+	/*
+	 * Debugger-query classes (ProcessDebugPort=7, ProcessDebugObjectHandle=0x1e,
+	 * ProcessDebugFlags=0x1f, including dirty upper-32 class values) MUST ALSO
+	 * delegate to Wine/kernel truth and NEVER fabricate debugger state.
+	 */
 	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
-	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1, 7, 0, 4, 0) != NTSTATUS_INFO_LENGTH_MISMATCH) ok = false;
-	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1, 0x1e, 0, 0, 0) != NTSTATUS_INFO_LENGTH_MISMATCH) ok = false;
-	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1, 0x1f, 0, 8, 0) != NTSTATUS_INFO_LENGTH_MISMATCH) ok = false;
+	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1, 7, (uintptr_t)&out64, 8, (uintptr_t)&retlen) != NTSTATUS_WINE_FALLBACK_MARKER) ok = false;
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1, 0xdeadbeef00000007ULL, (uintptr_t)&out64, 8, (uintptr_t)&retlen) != NTSTATUS_WINE_FALLBACK_MARKER) ok = false;
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1, 0x1e, (uintptr_t)&out64, 8, (uintptr_t)&retlen) != NTSTATUS_WINE_FALLBACK_MARKER) ok = false;
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1, 0x1f, (uintptr_t)&out32, 4, (uintptr_t)&retlen) != NTSTATUS_WINE_FALLBACK_MARKER) ok = false;
 
-	/* Dirty upper 32 bits of RDX (class=7) and R9 (len=8) must still succeed */
-	out64 = 0x11223344ULL;
-	retlen = 0;
-	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1,
-			   0xdeadbeef00000007ULL, (uintptr_t)&out64,
-			   0xcafebabe00000008ULL, (uintptr_t)&retlen) != NTSTATUS_SUCCESS ||
-	    out64 != 0ULL || retlen != 8U)
-		ok = false;
-
-	/* ProcessDebugObjectHandle (0x1e) -> STATUS_PORT_NOT_SET + ReturnLength=8 */
-	out64 = 0x55667788ULL;
-	retlen = 0;
-	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1,
-			   0x1e, (uintptr_t)&out64, 8, (uintptr_t)&retlen) != NTSTATUS_PORT_NOT_SET ||
-	    out64 != 0ULL || retlen != 8U)
-		ok = false;
-
-	/* ProcessDebugFlags (0x1f) with NULL ReturnLength -> SUCCESS + out32=1 */
-	out32 = 0;
-	if (win64_syscall5(SSN_NtQueryInformationProcess, (uint64_t)-1,
-			   0x1f, (uintptr_t)&out32, 4, 0) != NTSTATUS_SUCCESS ||
-	    out32 != 1U)
+	/* Output buffers must remain untouched by the SUD runtime */
+	if (out64 != 0xdeadbeefULL || out32 != 0xdeadbeefU || retlen != 0x55555555U)
 		ok = false;
 
 	disable_sud();
-	if (ok && tls_fb_hits == 5)
-		PASS(name, " (handles, classes, length mismatches, dirty high32, & NULL ReturnLength verified)");
+	if (ok && tls_fb_hits == 9)
+		PASS(name, " (all 9 NtQueryInformationProcess calls including debug classes 7/0x1e/0x1f delegated to Wine)");
 	else
-		FAIL(name, "NtQueryInformationProcess boundary failed (ok=%d fb=%lu)",
+		FAIL(name, "NtQueryInformationProcess delegation audit failed (ok=%d fb=%lu)",
 		     ok, (unsigned long)tls_fb_hits);
 }
 

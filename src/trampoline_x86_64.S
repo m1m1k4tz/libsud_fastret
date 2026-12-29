@@ -97,11 +97,9 @@ sud_fast_return_trampoline:
 .hidden sud_safe_read_u16
 .hidden sud_safe_read_u64
 .hidden sud_safe_write_u64
-.hidden sud_safe_write_u32
 .hidden sud_safe_r16_insn
 .hidden sud_safe_r64_insn
 .hidden sud_safe_w64_insn
-.hidden sud_safe_w32_insn
 .hidden sud_safe_access_fault
 
 .globl sud_safe_read_u16
@@ -138,17 +136,6 @@ sud_safe_w64_insn:
     mov eax, 1
     ret
 .size sud_safe_write_u64, .-sud_safe_write_u64
-
-.globl sud_safe_write_u32
-.type sud_safe_write_u32, @function
-/* int sud_safe_write_u32(void *ptr, uint32_t val); */
-sud_safe_write_u32:
-.globl sud_safe_w32_insn
-sud_safe_w32_insn:
-    mov dword ptr [rdi], esi
-    mov eax, 1
-    ret
-.size sud_safe_write_u32, .-sud_safe_write_u32
 
 .globl sud_safe_access_fault
 .type sud_safe_access_fault, @function

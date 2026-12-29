@@ -6,19 +6,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Default Windows 10/11 (22H2/23H2) x64 Direct Syscall Numbers */
+/* Default Windows 10/11 (22H2/23H2) x64 Direct Syscall Numbers (pure timing/scheduling only) */
 #define DEFAULT_SSN_NtQueryPerformanceCounter 0x0031U
 #define DEFAULT_SSN_NtDelayExecution          0x0034U
 #define DEFAULT_SSN_NtYieldExecution          0x0046U
 #define DEFAULT_SSN_NtQuerySystemTime         0x005aU
-#define DEFAULT_SSN_NtQueryInformationProcess 0x0019U
 
 struct sud_ssn_table {
     uint32_t nt_query_performance_counter;
     uint32_t nt_delay_execution;
     uint32_t nt_yield_execution;
     uint32_t nt_query_system_time;
-    uint32_t nt_query_information_process;
     bool     discovered_from_pe;
 };
 
