@@ -4,8 +4,10 @@ Documentation=https://github.com/m1m1k4tz/open-gaming-integrity
 
 [Socket]
 ListenStream=/run/sud-attestd/attest.sock
-SocketMode=0666
-DirectoryMode=0755
+SocketUser=root
+SocketGroup=ogi
+SocketMode=0660
+DirectoryMode=0750
 Accept=no
 
 [Install]

@@ -28,8 +28,15 @@
 #include <unistd.h>
 
 #include "../include/ogi_client.h"
+#include "../include/ogi_verify.h"
 #include "../include/sud_posture.h"
 #include "../third_party/eac-ebpf/Kernel/ProcessProtectionEvents.h"
+
+#include <openssl/evp.h>
+
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
 
 static int g_pass;
 static int g_skip;
@@ -389,7 +396,7 @@ static void test_posture_report_invariants(void)
     sud_collect_posture(&r);
 
     bool ok = (r.distro_name[0] != '\0');
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < SUD_POSTURE_BASELINE_COUNT; i++) {
         if (!r.checks[i].id || !r.checks[i].name || !r.checks[i].detail[0]) {
             ok = false;
         }
@@ -401,9 +408,174 @@ static void test_posture_report_invariants(void)
             ok = false;
         }
     }
+    for (int i = 0; i < SUD_POSTURE_ADVISORY_COUNT; i++) {
+        if (!r.advisory[i].id || !r.advisory[i].name || !r.advisory[i].detail[0]) {
+            ok = false;
+        }
+        bool bit_set = (r.posture_mask & r.advisory[i].posture_bit) != 0;
+        if (r.advisory[i].level == SUD_CHECK_PASS && !bit_set) {
+            ok = false;
+        }
+        if (r.advisory[i].level != SUD_CHECK_PASS && bit_set) {
+            ok = false;
+        }
+    }
 
-    if (ok) PASS(name, " (8/8 posture checks consistent with posture_mask=0x%02x)", r.posture_mask);
+    if (ok) PASS(name, " (8 baseline + 3 advisory posture checks consistent, posture_mask=0x%03x)", r.posture_mask);
     else    FAIL(name, "posture report invariants violated");
+}
+
+static void test_pidfd_register_and_rejection(const char *sock_path)
+{
+    const char *name = "test_pidfd_register_and_rejection";
+
+    if (ogi_abi_version() != SUD_ATTEST_IPC_VERSION) {
+        FAIL(name, "ogi_abi_version()=%u expected %u", ogi_abi_version(), SUD_ATTEST_IPC_VERSION);
+        return;
+    }
+
+    int pfd = (int)syscall(SYS_pidfd_open, (pid_t)getpid(), 0U);
+    if (pfd < 0) {
+        SKIP(name, "pidfd_open unavailable");
+        return;
+    }
+
+    struct sud_attest_resp resp;
+    int rc = ogi_register_pidfd(sock_path, pfd, 0, NULL, &resp);
+    if (rc != 0 || resp.status != SUD_ATTEST_STATUS_OK || resp.cookie == 0) {
+        close(pfd);
+        FAIL(name, "ogi_register_pidfd failed rc=%d status=%u", rc, resp.status);
+        return;
+    }
+
+    /* Unregister via pidfd */
+    struct sud_attest_resp uresp;
+    rc = ogi_unregister_pidfd(sock_path, pfd, &uresp);
+    close(pfd);
+    if (rc != 0 || uresp.status != SUD_ATTEST_STATUS_OK) {
+        FAIL(name, "ogi_unregister_pidfd failed rc=%d status=%u", rc, uresp.status);
+        return;
+    }
+
+    /* Non-pidfd regular file passed to ogi_register_pidfd MUST be rejected with BAD_REQ */
+    int bad_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (bad_fd >= 0) {
+        struct sud_attest_resp bresp;
+        rc = ogi_register_pidfd(sock_path, bad_fd, 0, NULL, &bresp);
+        close(bad_fd);
+        if (rc != 0 || bresp.status != SUD_ATTEST_STATUS_BAD_REQ) {
+            FAIL(name, "non-pidfd FD was not rejected with BAD_REQ (rc=%d status=%u)", rc, bresp.status);
+            return;
+        }
+    }
+
+    PASS(name, " (SCM_RIGHTS pidfd register/unregister ok; non-pidfd FD rejected with BAD_REQ)");
+}
+
+static void put_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xffU);
+    p[1] = (uint8_t)((v >> 8) & 0xffU);
+}
+
+static void put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffU);
+    p[1] = (uint8_t)((v >> 8) & 0xffU);
+    p[2] = (uint8_t)((v >> 16) & 0xffU);
+    p[3] = (uint8_t)((v >> 24) & 0xffU);
+}
+
+static void test_tcg_event_log_replay(void)
+{
+    const char *name = "test_tcg_event_log_replay";
+
+    /* Build a minimal valid TCG Crypto Agile (Spec ID Event03 + 1 SHA-256 PCR0 event) log */
+    uint8_t log[256];
+    memset(log, 0, sizeof(log));
+    size_t off = 0;
+
+    /* Legacy header: pcr=0, type=EV_NO_ACTION(3), sha1[20]=0, size=16, "Spec ID Event03\0" */
+    put_le32(log + off, 0); off += 4;
+    put_le32(log + off, 3); off += 4;
+    off += 20;
+    put_le32(log + off, 16); off += 4;
+    memcpy(log + off, "Spec ID Event03", 16); off += 16;
+
+    /* Event 1: pcr=0, type=1, count=1, alg=SHA256(0x000b), digest=0x42..42, ev_size=4, "OGI\0" */
+    uint8_t ev_dig[32];
+    memset(ev_dig, 0x42, sizeof(ev_dig));
+    put_le32(log + off, 0); off += 4;
+    put_le32(log + off, 1); off += 4;
+    put_le32(log + off, 1); off += 4;
+    put_le16(log + off, 0x000bU); off += 2;
+    memcpy(log + off, ev_dig, 32); off += 32;
+    put_le32(log + off, 4); off += 4;
+    memcpy(log + off, "OGI", 4); off += 4;
+
+    /* Compute expected PCR0 = SHA-256(0x00*32 || ev_dig) */
+    uint8_t expected_pcrs[SUD_QUOTE_MAX_PCRS][32];
+    memset(expected_pcrs, 0, sizeof(expected_pcrs));
+    uint8_t zero32[32];
+    memset(zero32, 0, sizeof(zero32));
+    EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+    unsigned int dlen = 0;
+    EVP_DigestInit_ex(mctx, EVP_sha256(), NULL);
+    EVP_DigestUpdate(mctx, zero32, 32);
+    EVP_DigestUpdate(mctx, ev_dig, 32);
+    EVP_DigestFinal_ex(mctx, expected_pcrs[0], &dlen);
+    EVP_MD_CTX_free(mctx);
+
+    uint8_t replayed[SUD_QUOTE_MAX_PCRS][32];
+    uint32_t entries = 0;
+    bool matches = false;
+    int rc = ogi_replay_tcg_event_log_sha256(log, off, expected_pcrs, replayed, &entries, &matches);
+    if (rc != 0 || entries != 1 || !matches) {
+        FAIL(name, "valid TCG log replay failed (rc=%d entries=%u matches=%d)", rc, entries, matches);
+        return;
+    }
+
+    /* Tamper PCR0 and assert mismatch is detected */
+    expected_pcrs[0][0] ^= 0xffU;
+    rc = ogi_replay_tcg_event_log_sha256(log, off, expected_pcrs, replayed, &entries, &matches);
+    if (rc != 0 || matches) {
+        FAIL(name, "tampered PCR0 was not detected by TCG log replay");
+        return;
+    }
+
+    PASS(name, " (Spec ID Event03 + TCG_PCR_EVENT2 SHA-256 replay verified; tampered PCR0 rejected)");
+}
+
+static void test_ek_ak_query(const char *sock_path)
+{
+    const char *name = "test_ek_ak_query";
+    uint8_t *blob = NULL;
+    size_t blob_len = 0;
+    struct sud_attest_resp resp;
+    int rc = ogi_get_ek_ak(sock_path, &blob, &blob_len, &resp);
+    if (rc != 0 && resp.status == SUD_ATTEST_STATUS_TPM_ERR) {
+        SKIP(name, "no TPM/swtpm attached to daemon");
+        return;
+    }
+    if (rc != 0 || !blob || blob_len < sizeof(struct sud_tpm_ek_ak_info)) {
+        free(blob);
+        FAIL(name, "ogi_get_ek_ak failed rc=%d status=%u len=%zu", rc, resp.status, blob_len);
+        return;
+    }
+    struct sud_tpm_ek_ak_info info;
+    memcpy(&info, blob, sizeof(info));
+    size_t expect = sizeof(info) + info.ek_pub_len + info.ek_cert_len +
+                    info.ak_pub_len + info.ak_name_len;
+    free(blob);
+    if (info.magic != SUD_EK_AK_MAGIC || info.version != SUD_EK_AK_VERSION ||
+        expect != blob_len || info.ek_pub_len == 0 || info.ak_pub_len != 65 ||
+        info.ak_name_len < 34) {
+        FAIL(name, "malformed EK/AK blob (ek_pub=%u ak_pub=%u ak_name=%u)",
+             info.ek_pub_len, info.ak_pub_len, info.ak_name_len);
+        return;
+    }
+    PASS(name, " (EK TPM2B_PUBLIC=%uB, EK_cert=%uB, AK_pub=%uB, AK_name=%uB)",
+         info.ek_pub_len, info.ek_cert_len, info.ak_pub_len, info.ak_name_len);
 }
 
 int main(int argc, char **argv)
@@ -421,11 +593,14 @@ int main(int argc, char **argv)
 
     printf("=== OGI Attestation & Broker Security Audit Suite (sock=%s) ===\n", sock_path);
     test_posture_report_invariants();
+    test_tcg_event_log_replay();
     test_malformed_ipc_fuzz(sock_path);
     test_csprng_cookies(sock_path);
+    test_pidfd_register_and_rejection(sock_path);
     test_per_uid_quota_and_cross_uid_denial(sock_path, max_per_uid);
     test_lock_file_fd_validation(sock_path);
     test_subscriber_limit_and_cleanup(sock_path);
+    test_ek_ak_query(sock_path);
     test_live_ebpf_deny_tags_and_stream(sock_path);
 
     printf("\nAttest Security Summary: pass=%d skip=%d fail=%d\n", g_pass, g_skip, g_fail);

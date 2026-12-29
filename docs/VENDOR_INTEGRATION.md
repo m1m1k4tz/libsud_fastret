@@ -50,7 +50,7 @@ Anti-cheat and anti-tamper modules frequently execute direct `syscall` instructi
 ## 4. Integrating Host Readiness & Attestation
 
 ### A. Pre-Flight Host Posture Check (`sud-attest-check`)
-Game launchers or Linux anti-cheat runtimes can invoke `sud-attest-check --json` (or embed header-only [`include/sud_posture.h`](../include/sud_posture.h) directly under MIT) to diagnose all 8 Linux gaming integrity prerequisites and surface distro-specific remediation (`grubby`, `rpm-ostree kargs`, `update-grub`, `sdboot-manage`):
+Game launchers or Linux anti-cheat runtimes can invoke `sud-attest-check --json` (or embed header-only [`include/sud_posture.h`](../include/sud_posture.h) directly under MIT) to diagnose all 8 baseline Linux gaming integrity prerequisites plus 3 advisory kernel hardening sysctls, with distro-specific remediation (`grubby`, `rpm-ostree kargs`, `update-grub`, `sdboot-manage`):
 
 1. UEFI Secure Boot + enrolled `db` keys (`SUD_POSTURE_SECURE_BOOT`)
 2. TPM 2.0 (`/dev/tpmrm0`) + TCG binary event log (`SUD_POSTURE_TPM2`)
@@ -60,21 +60,25 @@ Game launchers or Linux anti-cheat runtimes can invoke `sud-attest-check --json`
 6. `kexec` disabled (`SUD_POSTURE_NO_KEXEC`)
 7. IOMMU active with `iommu.passthrough=0` (`SUD_POSTURE_IOMMU_STRICT`)
 8. Stage 2 SUD trampoline availability (`SUD_POSTURE_SUD_STAGE2`)
+9. Advisory hardening (`bits 8..10`): `kernel.perf_event_paranoid >= 2`, `kernel.yama.ptrace_scope >= 1`, `kernel.unprivileged_bpf_disabled >= 1`. `sud-attestd` refreshes posture dynamically on every client request so runtime sysctl changes are never stale.
 
-### B. Out-of-Process Broker IPC & MIT Client SDK (`include/ogi_client.h`, `build/libogi_client.a`)
-- Fixed-size ABI (`sizeof(struct sud_attest_req) == 48`, `sizeof(struct sud_attest_resp) == 64`, `sizeof(struct sud_tpm_quote_bundle) == 336`, `sizeof(struct sud_event_hdr) == 16`, verified via `_Static_assert`).
-- **MIT-Licensed Vendor Client SDK (`libogi_client.a`):** Zero-dependency C library (`ogi_register`, `ogi_unregister`, `ogi_status`, `ogi_lock_file_fd`, `ogi_request_quote`, `ogi_subscribe`, `ogi_recv_event`) with a complete ~150-line reference example in [`examples/mock_vendor_ac.c`](../examples/mock_vendor_ac.c) linking zero `libbpf`/`libtss2` libraries.
-- **Hardware-Signed Remote `TPM2_Quote` (`SUD_ATTEST_OP_QUOTE`) & Zero-`libtss2` Verifier (`tools/sud-attest-verify.c`):**
-  - `sud-attestd` creates a TPM-resident restricted ECDSA-P256 Attestation Key (AK), signs SHA-256 PCRs `0..7` + the server-provided 32-byte nonce via `Esys_Quote`, and returns a self-contained `.ogiq` bundle (`ak_pub | TPMS_ATTEST | sig_r | sig_s | event_log`).
-  - `tools/sud-attest-verify` links only OpenSSL `libcrypto` (`EVP_DigestVerify`) to validate `TPMS_ATTEST`, server nonce, PCR digest, and ECDSA-P256 signature—demonstrating backend verification with zero TPM libraries on the game server.
-- **Daemon Hardening (`daemon/attestd.c`):**
-  - Authenticates callers via `SO_PEERCRED` + race-free `SO_PEERPIDFD`, assigns `SYS_getrandom` CSPRNG cookies, enforces per-UID slot quotas (`--max-per-uid`) and same-UID multi-PID session ownership, locks regular-file FDs passed via `SCM_RIGHTS` into `eac-ebpf` `DenyTags` (`-ETXTBSY`), streams real-time `DenialRecord`/`MappedFileRecord`/`ExecRecord` events to up to 8 concurrent vendor subscribers, and detaches/unloads all eBPF links via `pidfd` on target exit.
+### B. Out-of-Process Broker IPC, MIT Client/Verifier SDKs & Packaging
+- Fixed-size ABI (`sud_attest_req == 48B`, `sud_attest_resp == 64B`, `sud_tpm_quote_bundle == 336B`, `sud_tpm_ek_ak_info == 32B`, `sud_event_hdr == 16B`, verified via `_Static_assert`).
+- **MIT-Licensed Vendor Client SDK (`libogi_client.a`, `libogi_client.so.1`, `ogi-client.pc`):**
+  - Zero-dependency C library (`ogi_abi_version`, `ogi_register`, `ogi_register_pidfd`, `ogi_unregister`, `ogi_unregister_pidfd`, `ogi_status`, `ogi_lock_file_fd`, `ogi_request_quote`, `ogi_get_ek_ak`, `ogi_activate_credential`, `ogi_subscribe`, `ogi_subscribe_pid`, `ogi_recv_event`) with a reference example in [`examples/mock_vendor_ac.c`](../examples/mock_vendor_ac.c) linking zero `libbpf`/`libtss2` libraries.
+  - **Steam `pressure-vessel` / Flatpak Container Safety:** `ogi_register_pidfd()` / `ogi_unregister_pidfd()` pass a `pidfd` over `SCM_RIGHTS`; `sud-attestd` resolves the true root-namespace TGID from `/proc/self/fdinfo/<pidfd>`.
+- **Hardware-Signed Bound-Claims `TPM2_Quote`, EK/AK `ActivateCredential` & Zero-`libtss2` Verifier Library (`libogi_verify.a`, `ogi-verify.pc`):**
+  - `sud-attestd` binds `SHA-256("OGI-QUOTE-V1" || server_nonce || le32(posture_mask) || le32(ebpf_active))` into `TPMS_ATTEST.extraData` (`SUD_QUOTE_FLAG_BOUND_CLAIMS`) and signs SHA-256 PCRs `0..7` with a TPM-resident restricted ECDSA-P256 AK (`Esys_Quote`). Tampering with `posture_mask`, `ebpf_active`, `nonce`, PCRs, or the signature fails verification.
+  - `SUD_ATTEST_OP_GET_EK_AK` + `SUD_ATTEST_OP_ACTIVATE_CRED` expose the TCG RSA-2048 EK public key, optional EK X.509 certificate (NV `0x01c00002`), AK public point/name, and hardware `Esys_ActivateCredential` so backends can chain AK trust to manufacturer EK CAs.
+  - `libogi_verify.a` (`include/ogi_verify.h`) and `tools/sud-attest-verify [--json]` link only OpenSSL `libcrypto` (zero `libtss2`) and include SHA-256 `TCG_PCR_EVENT2` (`Spec ID Event03`) PCR 0–7 event log replay verification.
+- **Daemon & Packaging Hardening (`daemon/attestd.c`, `make install`, `make vendor-report`):**
+  - `SO_PEERCRED` + race-free `SO_PEERPIDFD`, `SYS_getrandom` CSPRNG cookies, per-UID quotas (`--max-per-uid`), `SCM_RIGHTS` FD-based `DenyTags` (`-ETXTBSY`), UID/PID-isolated subscriber streaming (preventing cross-user `ExecEvents`/`DenialRecord` leaks), `SUD_EVENT_TYPE_DROPS` ring-buffer overflow telemetry, and `pidfd`-driven automatic eBPF unload on exit.
+  - `daemon/sud-attestd.socket` ships hardened (`SocketGroup=ogi`, `SocketMode=0660`, `daemon/sysusers-ogi.conf`), `make install` installs headers, `libogi_client.so.1`, `libogi_verify.a`, `pkg-config` files, and systemd units, and `make vendor-report` generates `build/vendor-report.{json,md}`.
 
 ---
 
 ## 5. Remaining Steps for Production Anti-Cheat Deployment
 
-1. **EK Manufacturer Certificate Chain Verification:** Pair `sud-attestd`'s restricted ECDSA-P256 AK with TPM `MakeCredential`/`ActivateCredential` against vendor-trusted TPM manufacturer EK CA certificates on the remote backend.
-2. **Production Socket Access Policy:** Launch `sud-attestd` with `--socket-mode 0660` (dedicated systemd group or Polkit authorization) instead of the local development default `0666`.
-3. **Vendor/Distro-Signed Native Packaging (No Local `LD_PRELOAD`/`patchelf`):** Ship runtime libraries inside signed Steam Runtime / Proton / distro packages verified with `fs-verity` or IMA and audited via `eac-ebpf`'s `MappedFileEvents`.
-4. **Server-Side Authority:** Combine kernel-level `eac-ebpf` protection + hardware `TPM2_Quote` attestation with server-side gameplay validation and behavioral/statistical anomaly detection.
+1. **Manufacturer EK CA Trust Store on Backend:** Verify the X.509 EK certificate returned by `ogi_get_ek_ak()` against your backend's trusted TPM manufacturer root/intermediate CA bundle (Intel/AMD/Infineon/Nuvoton/STMicroelectronics) and issue a `TPM2_MakeCredential` challenge verified via `ogi_activate_credential()`.
+2. **Vendor/Distro-Signed Native Packaging (No Local `LD_PRELOAD`/`patchelf`):** Ship runtime libraries inside signed Steam Runtime / Proton / distro packages verified with `fs-verity` or IMA and audited via `eac-ebpf`'s `MappedFileEvents`.
+3. **Server-Side Authority:** Combine kernel-level `eac-ebpf` protection + hardware `TPM2_Quote` attestation with server-side gameplay validation and behavioral/statistical anomaly detection.

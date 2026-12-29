@@ -53,7 +53,7 @@ fi
 
 if [[ "$SKIP_KERNEL_BUILD" != "1" ]]; then
     echo "=== [Kernel-E2E 2/6] x86-64 patched kernel build (BTF + BPF_LSM + TPM2 + SUD) ==="
-    if [[ ! -f "$BZIMAGE" ]] || ! grep -q "CONFIG_BPF_LSM=y" "$KBUILD_X64/.config" 2>/dev/null || ! grep -q "CONFIG_SECCOMP_FILTER=y" "$KBUILD_X64/.config" 2>/dev/null || ! grep -q "CONFIG_TCG_TIS=y" "$KBUILD_X64/.config" 2>/dev/null; then
+    if [[ ! -f "$BZIMAGE" ]] || ! grep -q "CONFIG_BPF_LSM=y" "$KBUILD_X64/.config" 2>/dev/null || ! grep -q "CONFIG_SECCOMP_FILTER=y" "$KBUILD_X64/.config" 2>/dev/null || ! grep -q "CONFIG_TCG_TIS=y" "$KBUILD_X64/.config" 2>/dev/null || ! grep -q "CONFIG_CROSS_MEMORY_ATTACH=y" "$KBUILD_X64/.config" 2>/dev/null; then
         git -C "$LINUX_SRC" reset --hard HEAD
         git -C "$LINUX_SRC" clean -fd
         git -C "$LINUX_SRC" apply "$REPO_ROOT"/kernel/0001-*.patch \
@@ -70,6 +70,7 @@ CONFIG_64BIT=y
 CONFIG_SMP=y
 CONFIG_EXPERT=y
 CONFIG_MULTIUSER=y
+CONFIG_CROSS_MEMORY_ATTACH=y
 $KERNEL_COMP
 CONFIG_PRINTK=y
 CONFIG_EARLY_PRINTK=y
@@ -311,11 +312,15 @@ if [[ "$USEC_PASS_COUNT" -lt 2 ]]; then
     exit 1
 fi
 if [[ "$HAVE_SWTPM" -eq 1 ]]; then
-    grep -q "TPM2_Quote ECDSA-P256-SHA256 VERIFIED" "$QEMU_LOG" || {
+    grep -q "Hardware TPM2_Quote ECDSA-P256-SHA256 verified" "$QEMU_LOG" || {
         echo "[FAIL] Live /dev/tpmrm0 TPM2_Quote ECDSA-P256 verification did not pass inside QEMU!" >&2
         exit 1
     }
-    grep -q "Tamper self-test: bad nonce, mutated PCR, and mutated ECDSA signature all rejected" "$QEMU_LOG" || {
+    grep -q "claims_bound=yes" "$QEMU_LOG" || {
+        echo "[FAIL] Live /dev/tpmrm0 TPM2_Quote did not bind posture_mask/ebpf claims!" >&2
+        exit 1
+    }
+    grep -q "Tamper self-test passed (corrupted signature + forged posture_mask rejected)" "$QEMU_LOG" || {
         echo "[FAIL] TPM2_Quote negative tamper self-test did not pass inside QEMU!" >&2
         exit 1
     }
@@ -348,6 +353,14 @@ grep -q "External PTRACE_ATTACH.*blocked with EPERM" "$QEMU_LOG" || {
 }
 grep -q "External open(/proc/.*blocked" "$QEMU_LOG" || {
     echo "[FAIL] External /proc/<pid>/mem access was not blocked!" >&2
+    exit 1
+}
+grep -q "External process_vm_readv.*blocked with EPERM" "$QEMU_LOG" || {
+    echo "[FAIL] External process_vm_readv was not blocked with EPERM!" >&2
+    exit 1
+}
+grep -q "External process_vm_writev.*blocked with EPERM" "$QEMU_LOG" || {
+    echo "[FAIL] External process_vm_writev was not blocked with EPERM!" >&2
     exit 1
 }
 grep -q "External BPF_MAP_GET_FD_BY_ID blocked with EPERM" "$QEMU_LOG" || {

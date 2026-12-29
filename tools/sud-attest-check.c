@@ -49,7 +49,7 @@ static void print_json_escaped(const char *s)
 static void print_json(const struct sud_posture_report *rep)
 {
     int pass_cnt = 0, warn_cnt = 0, fail_cnt = 0;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < SUD_POSTURE_BASELINE_COUNT; i++) {
         if (rep->checks[i].level == SUD_CHECK_PASS) pass_cnt++;
         else if (rep->checks[i].level == SUD_CHECK_WARN) warn_cnt++;
         else fail_cnt++;
@@ -60,11 +60,12 @@ static void print_json(const struct sud_posture_report *rep)
     print_json_escaped(rep->distro_name);
     printf(",\n");
     printf("  \"immutable\": %s,\n", rep->is_immutable ? "true" : "false");
-    printf("  \"posture_mask\": \"0x%02x\",\n", rep->posture_mask);
-    printf("  \"summary\": { \"pass\": %d, \"warn\": %d, \"fail\": %d, \"total\": 8 },\n",
-           pass_cnt, warn_cnt, fail_cnt);
+    printf("  \"posture_mask\": \"0x%03x\",\n", rep->posture_mask);
+    printf("  \"baseline_mask\": \"0x%02x\",\n", rep->posture_mask & SUD_POSTURE_BASELINE_MASK);
+    printf("  \"summary\": { \"pass\": %d, \"warn\": %d, \"fail\": %d, \"total\": %d },\n",
+           pass_cnt, warn_cnt, fail_cnt, SUD_POSTURE_BASELINE_COUNT);
     printf("  \"checks\": [\n");
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < SUD_POSTURE_BASELINE_COUNT; i++) {
         const struct sud_check_result *c = &rep->checks[i];
         printf("    {\n");
         printf("      \"id\": "); print_json_escaped(c->id); printf(",\n");
@@ -72,7 +73,19 @@ static void print_json(const struct sud_posture_report *rep)
         printf("      \"status\": "); print_json_escaped(level_str(c->level)); printf(",\n");
         printf("      \"detail\": "); print_json_escaped(c->detail); printf(",\n");
         printf("      \"remediation\": "); print_json_escaped(c->remediation); printf("\n");
-        printf("    }%s\n", (i == 7) ? "" : ",");
+        printf("    }%s\n", (i == SUD_POSTURE_BASELINE_COUNT - 1) ? "" : ",");
+    }
+    printf("  ],\n");
+    printf("  \"advisory\": [\n");
+    for (int i = 0; i < SUD_POSTURE_ADVISORY_COUNT; i++) {
+        const struct sud_check_result *c = &rep->advisory[i];
+        printf("    {\n");
+        printf("      \"id\": "); print_json_escaped(c->id); printf(",\n");
+        printf("      \"name\": "); print_json_escaped(c->name); printf(",\n");
+        printf("      \"status\": "); print_json_escaped(level_str(c->level)); printf(",\n");
+        printf("      \"detail\": "); print_json_escaped(c->detail); printf(",\n");
+        printf("      \"remediation\": "); print_json_escaped(c->remediation); printf("\n");
+        printf("    }%s\n", (i == SUD_POSTURE_ADVISORY_COUNT - 1) ? "" : ",");
     }
     printf("  ]\n");
     printf("}\n");
@@ -82,13 +95,14 @@ static void print_human(const struct sud_posture_report *rep)
 {
     int pass_cnt = 0, warn_cnt = 0, fail_cnt = 0;
 
-    printf("libsud_fastret / EAC Linux v2 Pre-Flight Check\n");
+    printf("open-gaming-integrity / EAC Linux v2 Pre-Flight Check\n");
     printf("Distro    : %s (%s)\n",
            rep->distro_name,
            rep->is_immutable ? "immutable/atomic" : "mutable");
-    printf("Posture   : 0x%02x\n\n", rep->posture_mask);
+    printf("Posture   : 0x%03x (baseline=0x%02x)\n\n",
+           rep->posture_mask, rep->posture_mask & SUD_POSTURE_BASELINE_MASK);
 
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < SUD_POSTURE_BASELINE_COUNT; i++) {
         const struct sud_check_result *c = &rep->checks[i];
         if (c->level == SUD_CHECK_PASS) pass_cnt++;
         else if (c->level == SUD_CHECK_WARN) warn_cnt++;
@@ -101,8 +115,18 @@ static void print_human(const struct sud_posture_report *rep)
         }
     }
 
-    printf("\nSummary: %d pass, %d warn, %d fail (of 8 checks)\n",
-           pass_cnt, warn_cnt, fail_cnt);
+    printf("\nAdvisory Hardening Checks:\n");
+    for (int i = 0; i < SUD_POSTURE_ADVISORY_COUNT; i++) {
+        const struct sud_check_result *c = &rep->advisory[i];
+        printf("[%s] A%d. %s\n", level_tag(c->level), i + 1, c->name);
+        printf("       %s\n", c->detail);
+        if (c->level != SUD_CHECK_PASS && c->remediation[0] != '\0') {
+            printf("       Fix: %s\n", c->remediation);
+        }
+    }
+
+    printf("\nSummary: %d pass, %d warn, %d fail (of %d baseline checks)\n",
+           pass_cnt, warn_cnt, fail_cnt, SUD_POSTURE_BASELINE_COUNT);
 }
 
 int main(int argc, char **argv)

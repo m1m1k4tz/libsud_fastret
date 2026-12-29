@@ -21,13 +21,27 @@
 extern "C" {
 #endif
 
+/* Return compiled IPC ABI version (SUD_ATTEST_IPC_VERSION). */
+uint32_t ogi_abi_version(void);
+
 /* Register target_pid (0 = caller's own PID) with sud-attestd. Returns 0 on transport ok. */
 int ogi_register(const char *sock_path, uint32_t target_pid, uint32_t flags,
                  const uint8_t nonce[32], struct sud_attest_resp *resp_out);
 
+/*
+ * Namespace-safe registration via SCM_RIGHTS pidfd (for Steam pressure-vessel / Flatpak).
+ * sud-attestd resolves the true host-namespace TGID from /proc/self/fdinfo/<pidfd>.
+ */
+int ogi_register_pidfd(const char *sock_path, int target_pidfd, uint32_t flags,
+                       const uint8_t nonce[32], struct sud_attest_resp *resp_out);
+
 /* Unregister target_pid (0 = caller's own PID). */
 int ogi_unregister(const char *sock_path, uint32_t target_pid,
                    struct sud_attest_resp *resp_out);
+
+/* Namespace-safe unregistration via SCM_RIGHTS pidfd. */
+int ogi_unregister_pidfd(const char *sock_path, int target_pidfd,
+                         struct sud_attest_resp *resp_out);
 
 /* Query daemon status, posture mask, eBPF state, and denial count. */
 int ogi_status(const char *sock_path, uint32_t target_pid,
@@ -49,11 +63,32 @@ int ogi_request_quote(const char *sock_path, const uint8_t nonce[32], bool inclu
                       struct sud_attest_resp *resp_out);
 
 /*
+ * Fetch TPM 2.0 EK public key, optional EK X.509 certificate, AK public point, and AK name
+ * (sud_tpm_ek_ak_info + trailing slices). Caller must free(*blob_out) on success.
+ */
+int ogi_get_ek_ak(const char *sock_path, uint8_t **blob_out, size_t *blob_len_out,
+                  struct sud_attest_resp *resp_out);
+
+/*
+ * Run TPM2_ActivateCredential on sud-attestd using (cred_blob, enc_secret) produced by a
+ * remote backend's MakeCredential against EK+AK. Decrypted secret is returned in
+ * resp_out->quote_digest[0..resp_out->quote_len-1].
+ */
+int ogi_activate_credential(const char *sock_path,
+                            const uint8_t *cred_blob, size_t cred_blob_len,
+                            const uint8_t *enc_secret, size_t enc_secret_len,
+                            struct sud_attest_resp *resp_out);
+
+/*
  * Open a persistent vendor event stream (sub_flags: SUD_ATTEST_FLAG_SUB_*).
  * Returns connected socket FD >= 0 on success (close via ogi_close()), or -1 on error.
  */
 int ogi_subscribe(const char *sock_path, uint32_t sub_flags,
                   struct sud_attest_resp *resp_out);
+
+/* Open a persistent vendor event stream filtered to a single target PID. */
+int ogi_subscribe_pid(const char *sock_path, uint32_t sub_flags, uint32_t filter_pid,
+                      struct sud_attest_resp *resp_out);
 
 /*
  * Poll and read the next framed event from a subscriber FD.

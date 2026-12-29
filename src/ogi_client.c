@@ -154,16 +154,43 @@ static int ogi_simple_rpc(const char *sock_path, uint16_t op, uint32_t target_pi
     return 0;
 }
 
+uint32_t ogi_abi_version(void)
+{
+    return SUD_ATTEST_IPC_VERSION;
+}
+
 int ogi_register(const char *sock_path, uint32_t target_pid, uint32_t flags,
                  const uint8_t nonce[32], struct sud_attest_resp *resp_out)
 {
     return ogi_simple_rpc(sock_path, SUD_ATTEST_OP_REGISTER, target_pid, flags, nonce, -1, resp_out);
 }
 
+int ogi_register_pidfd(const char *sock_path, int target_pidfd, uint32_t flags,
+                       const uint8_t nonce[32], struct sud_attest_resp *resp_out)
+{
+    if (target_pidfd < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    return ogi_simple_rpc(sock_path, SUD_ATTEST_OP_REGISTER, 0,
+                          flags | SUD_ATTEST_FLAG_PIDFD, nonce, target_pidfd, resp_out);
+}
+
 int ogi_unregister(const char *sock_path, uint32_t target_pid,
                    struct sud_attest_resp *resp_out)
 {
     return ogi_simple_rpc(sock_path, SUD_ATTEST_OP_UNREGISTER, target_pid, 0, NULL, -1, resp_out);
+}
+
+int ogi_unregister_pidfd(const char *sock_path, int target_pidfd,
+                         struct sud_attest_resp *resp_out)
+{
+    if (target_pidfd < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    return ogi_simple_rpc(sock_path, SUD_ATTEST_OP_UNREGISTER, 0,
+                          SUD_ATTEST_FLAG_PIDFD, NULL, target_pidfd, resp_out);
 }
 
 int ogi_status(const char *sock_path, uint32_t target_pid,
@@ -242,8 +269,109 @@ int ogi_request_quote(const char *sock_path, const uint8_t nonce[32], bool inclu
     return 0;
 }
 
-int ogi_subscribe(const char *sock_path, uint32_t sub_flags,
+int ogi_get_ek_ak(const char *sock_path, uint8_t **blob_out, size_t *blob_len_out,
                   struct sud_attest_resp *resp_out)
+{
+    if (!blob_out || !blob_len_out) {
+        errno = EINVAL;
+        return -1;
+    }
+    *blob_out = NULL;
+    *blob_len_out = 0;
+
+    int fd = ogi_connect_sock(sock_path);
+    if (fd < 0) {
+        return -1;
+    }
+
+    struct sud_attest_req req;
+    memset(&req, 0, sizeof(req));
+    req.magic   = SUD_ATTEST_IPC_MAGIC;
+    req.version = SUD_ATTEST_IPC_VERSION;
+    req.op      = SUD_ATTEST_OP_GET_EK_AK;
+    req.pid     = (uint32_t)getpid();
+
+    struct sud_attest_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    if (!send_full(fd, &req, sizeof(req)) || !recv_full(fd, &resp, sizeof(resp)) ||
+        resp.magic != SUD_ATTEST_IPC_MAGIC || resp.version != SUD_ATTEST_IPC_VERSION) {
+        close(fd);
+        return -1;
+    }
+    if (resp_out) {
+        *resp_out = resp;
+    }
+    if (resp.status != SUD_ATTEST_STATUS_OK ||
+        resp.quote_len < sizeof(struct sud_tpm_ek_ak_info) ||
+        resp.quote_len > SUD_EK_AK_MAX_BYTES) {
+        close(fd);
+        return -1;
+    }
+
+    uint8_t *buf = malloc(resp.quote_len);
+    if (!buf) {
+        close(fd);
+        return -1;
+    }
+    if (!recv_full(fd, buf, resp.quote_len)) {
+        free(buf);
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    *blob_out = buf;
+    *blob_len_out = resp.quote_len;
+    return 0;
+}
+
+int ogi_activate_credential(const char *sock_path,
+                            const uint8_t *cred_blob, size_t cred_blob_len,
+                            const uint8_t *enc_secret, size_t enc_secret_len,
+                            struct sud_attest_resp *resp_out)
+{
+    if (!cred_blob || !enc_secret || cred_blob_len == 0 || enc_secret_len == 0 ||
+        cred_blob_len > SUD_ACTIVATE_MAX_BYTES || enc_secret_len > SUD_ACTIVATE_MAX_BYTES) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    int fd = ogi_connect_sock(sock_path);
+    if (fd < 0) {
+        return -1;
+    }
+
+    struct sud_attest_req req;
+    memset(&req, 0, sizeof(req));
+    req.magic   = SUD_ATTEST_IPC_MAGIC;
+    req.version = SUD_ATTEST_IPC_VERSION;
+    req.op      = SUD_ATTEST_OP_ACTIVATE_CRED;
+    req.pid     = (uint32_t)getpid();
+
+    struct sud_tpm_activate_req areq;
+    areq.cred_blob_len  = (uint32_t)cred_blob_len;
+    areq.enc_secret_len = (uint32_t)enc_secret_len;
+
+    struct sud_attest_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    bool ok = send_full(fd, &req, sizeof(req)) &&
+              send_full(fd, &areq, sizeof(areq)) &&
+              send_full(fd, cred_blob, cred_blob_len) &&
+              send_full(fd, enc_secret, enc_secret_len) &&
+              recv_full(fd, &resp, sizeof(resp)) &&
+              resp.magic == SUD_ATTEST_IPC_MAGIC &&
+              resp.version == SUD_ATTEST_IPC_VERSION;
+    close(fd);
+    if (!ok) {
+        return -1;
+    }
+    if (resp_out) {
+        *resp_out = resp;
+    }
+    return 0;
+}
+
+int ogi_subscribe_pid(const char *sock_path, uint32_t sub_flags, uint32_t filter_pid,
+                      struct sud_attest_resp *resp_out)
 {
     int fd = ogi_connect_sock(sock_path);
     if (fd < 0) {
@@ -255,8 +383,8 @@ int ogi_subscribe(const char *sock_path, uint32_t sub_flags,
     req.magic   = SUD_ATTEST_IPC_MAGIC;
     req.version = SUD_ATTEST_IPC_VERSION;
     req.op      = SUD_ATTEST_OP_SUBSCRIBE;
-    req.flags   = sub_flags;
-    req.pid     = (uint32_t)getpid();
+    req.flags   = sub_flags | (filter_pid != 0 ? SUD_ATTEST_FLAG_SUB_FILTER_PID : 0U);
+    req.pid     = filter_pid;
 
     struct sud_attest_resp resp;
     memset(&resp, 0, sizeof(resp));
@@ -270,6 +398,12 @@ int ogi_subscribe(const char *sock_path, uint32_t sub_flags,
         *resp_out = resp;
     }
     return fd;
+}
+
+int ogi_subscribe(const char *sock_path, uint32_t sub_flags,
+                  struct sud_attest_resp *resp_out)
+{
+    return ogi_subscribe_pid(sock_path, sub_flags, 0, resp_out);
 }
 
 int ogi_recv_event(int sub_fd, int timeout_ms, struct sud_event_hdr *hdr_out,

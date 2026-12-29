@@ -51,12 +51,16 @@ struct sud_check_result {
     char                 remediation[256];
 };
 
+#define SUD_POSTURE_BASELINE_COUNT 8
+#define SUD_POSTURE_ADVISORY_COUNT 3
+
 struct sud_posture_report {
     enum sud_distro_kind    distro_kind;
     bool                    is_immutable;
     char                    distro_name[96];
     uint32_t                posture_mask;
-    struct sud_check_result checks[8];
+    struct sud_check_result checks[SUD_POSTURE_BASELINE_COUNT];
+    struct sud_check_result advisory[SUD_POSTURE_ADVISORY_COUNT];
 };
 
 static inline ssize_t sud_read_small_file(const char *path, char *buf, size_t cap)
@@ -469,6 +473,86 @@ static inline void sud_collect_posture(struct sud_posture_report *rep)
             c->level = SUD_CHECK_FAIL;
             snprintf(c->detail, sizeof(c->detail), "CONFIG_SYSCALL_USER_DISPATCH unavailable (errno=%d)", errno);
             snprintf(c->remediation, sizeof(c->remediation), "Boot Linux 5.11+ with CONFIG_SYSCALL_USER_DISPATCH=y");
+        }
+    }
+
+    /* Advisory 1: kernel.perf_event_paranoid >= 2 (blocks unprivileged perf side-channels) */
+    {
+        struct sud_check_result *c = &rep->advisory[0];
+        c->id = "perf_event_paranoid";
+        c->name = "Perf Event Side-Channel Hardening";
+        c->posture_bit = SUD_POSTURE_PERF_HARDENED;
+        char buf[32] = {0};
+        if (sud_read_small_file("/proc/sys/kernel/perf_event_paranoid", buf, sizeof(buf)) > 0) {
+            int val = atoi(buf);
+            if (val >= 2) {
+                c->level = SUD_CHECK_PASS;
+                rep->posture_mask |= c->posture_bit;
+                snprintf(c->detail, sizeof(c->detail), "kernel.perf_event_paranoid=%d (>= 2)", val);
+            } else {
+                c->level = SUD_CHECK_WARN;
+                snprintf(c->detail, sizeof(c->detail),
+                         "kernel.perf_event_paranoid=%d (unprivileged perf profiling allowed)", val);
+                snprintf(c->remediation, sizeof(c->remediation),
+                         "echo 'kernel.perf_event_paranoid = 2' | sudo tee -a /etc/sysctl.d/99-sud-attest.conf && sudo sysctl --system");
+            }
+        } else {
+            c->level = SUD_CHECK_WARN;
+            snprintf(c->detail, sizeof(c->detail), "kernel.perf_event_paranoid sysctl unavailable");
+        }
+    }
+
+    /* Advisory 2: kernel.yama.ptrace_scope >= 1 (restricts cross-process ptrace/process_vm_readv) */
+    {
+        struct sud_check_result *c = &rep->advisory[1];
+        c->id = "yama_ptrace_scope";
+        c->name = "Yama Ptrace Scope";
+        c->posture_bit = SUD_POSTURE_YAMA_PTRACE;
+        char buf[32] = {0};
+        if (sud_read_small_file("/proc/sys/kernel/yama/ptrace_scope", buf, sizeof(buf)) > 0) {
+            int val = atoi(buf);
+            if (val >= 1) {
+                c->level = SUD_CHECK_PASS;
+                rep->posture_mask |= c->posture_bit;
+                snprintf(c->detail, sizeof(c->detail), "kernel.yama.ptrace_scope=%d (>= 1)", val);
+            } else {
+                c->level = SUD_CHECK_WARN;
+                snprintf(c->detail, sizeof(c->detail),
+                         "kernel.yama.ptrace_scope=0 (classic unrestricted same-UID ptrace)");
+                snprintf(c->remediation, sizeof(c->remediation),
+                         "echo 'kernel.yama.ptrace_scope = 1' | sudo tee -a /etc/sysctl.d/99-sud-attest.conf && sudo sysctl --system");
+            }
+        } else {
+            c->level = SUD_CHECK_WARN;
+            snprintf(c->detail, sizeof(c->detail), "Yama LSM not active (/proc/sys/kernel/yama/ptrace_scope absent)");
+            sud_format_karg_hint(rep, "lsm=landlock,lockdown,yama,integrity,selinux,bpf",
+                                 c->remediation, sizeof(c->remediation));
+        }
+    }
+
+    /* Advisory 3: kernel.unprivileged_bpf_disabled >= 1 */
+    {
+        struct sud_check_result *c = &rep->advisory[2];
+        c->id = "unprivileged_bpf_disabled";
+        c->name = "Unprivileged BPF Disabled";
+        c->posture_bit = SUD_POSTURE_UNPRIV_BPF_OFF;
+        char buf[32] = {0};
+        if (sud_read_small_file("/proc/sys/kernel/unprivileged_bpf_disabled", buf, sizeof(buf)) > 0) {
+            int val = atoi(buf);
+            if (val >= 1) {
+                c->level = SUD_CHECK_PASS;
+                rep->posture_mask |= c->posture_bit;
+                snprintf(c->detail, sizeof(c->detail), "kernel.unprivileged_bpf_disabled=%d (>= 1)", val);
+            } else {
+                c->level = SUD_CHECK_WARN;
+                snprintf(c->detail, sizeof(c->detail),
+                         "kernel.unprivileged_bpf_disabled=0 (unprivileged BPF enabled)");
+                snprintf(c->remediation, sizeof(c->remediation),
+                         "echo 'kernel.unprivileged_bpf_disabled = 1' | sudo tee -a /etc/sysctl.d/99-sud-attest.conf && sudo sysctl --system");
+            }
+        } else {
+            c->level = SUD_CHECK_WARN;
+            snprintf(c->detail, sizeof(c->detail), "kernel.unprivileged_bpf_disabled sysctl unavailable");
         }
     }
 }

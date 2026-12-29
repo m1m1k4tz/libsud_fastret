@@ -25,12 +25,12 @@ EAC_EBPF_OBJ := $(EAC_EBPF_DIR)/ProcessProtection.bpf.o
 EAC_EBPF_LSKEL := $(EAC_EBPF_DIR)/ProcessProtection.lskel.h
 EAC_EBPF_SKEL := build/ProcessProtection.skel.h
 
-HAVE_TSS2 := $(shell pkg-config --exists tss2-esys tss2-tctildr 2>/dev/null && echo 1 || echo 0)
+HAVE_TSS2 := $(shell pkg-config --exists tss2-esys tss2-tctildr tss2-mu 2>/dev/null && echo 1 || echo 0)
 DAEMON_CFLAGS := -O2 -Wall -Wextra -Werror
 DAEMON_LDFLAGS :=
 ifeq ($(HAVE_TSS2),1)
-DAEMON_CFLAGS += -DHAVE_TPM2_TSS $(shell pkg-config --cflags tss2-esys tss2-tctildr)
-DAEMON_LDFLAGS += $(shell pkg-config --libs tss2-esys tss2-tctildr)
+DAEMON_CFLAGS += -DHAVE_TPM2_TSS $(shell pkg-config --cflags tss2-esys tss2-tctildr tss2-mu)
+DAEMON_LDFLAGS += $(shell pkg-config --libs tss2-esys tss2-tctildr tss2-mu)
 endif
 
 all: libsud_fastret.so bench_sud test_correctness test_kernel_security test_userspace_security
@@ -68,23 +68,48 @@ bpf: | build
 		$(BPFTOOL) gen skeleton $(EAC_EBPF_OBJ) > $(EAC_EBPF_SKEL); \
 	fi
 
-tools: build build/sud-attest-check build/sud-attest-verify build/libogi_client.a build/mock_vendor_ac build/test_attest_security
+PREFIX ?= /usr/local
+LIBDIR ?= $(PREFIX)/lib
+INCLUDEDIR ?= $(PREFIX)/include/ogi
+BINDIR ?= $(PREFIX)/bin
+SBINDIR ?= $(PREFIX)/sbin
+PKGCONFIGDIR ?= $(LIBDIR)/pkgconfig
+SYSTEMDDIR ?= /usr/lib/systemd/system
+SYSUSERSDIR ?= /usr/lib/sysusers.d
+
+tools: build build/sud-attest-check build/sud-attest-verify build/libogi_client.a build/libogi_client.so.1 build/libogi_verify.a build/mock_vendor_ac build/test_attest_security build/ogi-client.pc build/ogi-verify.pc
 
 build/libogi_client.a: src/ogi_client.c include/ogi_client.h include/sud_attest_ipc.h | build
-	$(CC) $(TOOL_CFLAGS) -c src/ogi_client.c -o build/ogi_client.o
+	$(CC) $(TOOL_CFLAGS) -fPIC -c src/ogi_client.c -o build/ogi_client.o
 	ar rcs $@ build/ogi_client.o
+
+build/libogi_client.so.1: src/ogi_client.c include/ogi_client.h include/sud_attest_ipc.h | build
+	$(CC) $(TOOL_CFLAGS) -fPIC -shared -Wl,-soname,libogi_client.so.1 -Wl,-z,relro,-z,now src/ogi_client.c -o $@
+	ln -sf libogi_client.so.1 build/libogi_client.so
+
+build/libogi_verify.a: src/ogi_verify.c include/ogi_verify.h include/sud_attest_ipc.h | build
+	$(CC) $(TOOL_CFLAGS) -fPIC -c src/ogi_verify.c -o build/ogi_verify.o
+	ar rcs $@ build/ogi_verify.o
+
+build/ogi-client.pc: Makefile | build
+	@printf 'prefix=%s\nlibdir=%s\nincludedir=%s\n\nName: ogi-client\nDescription: MIT client SDK for open-gaming-integrity (sud-attestd)\nVersion: 1.0.0\nLibs: -L$${libdir} -logi_client\nCflags: -I$${includedir}\n' \
+	  "$(PREFIX)" "$(LIBDIR)" "$(INCLUDEDIR)" > $@
+
+build/ogi-verify.pc: Makefile | build
+	@printf 'prefix=%s\nlibdir=%s\nincludedir=%s\n\nName: ogi-verify\nDescription: Zero-libtss2 OpenSSL TPM2 Quote & TCG Event Log verifier for open-gaming-integrity\nVersion: 1.0.0\nRequires.private: libcrypto\nLibs: -L$${libdir} -logi_verify -lcrypto\nCflags: -I$${includedir}\n' \
+	  "$(PREFIX)" "$(LIBDIR)" "$(INCLUDEDIR)" > $@
 
 build/sud-attest-check: tools/sud-attest-check.c include/sud_posture.h include/sud_attest_ipc.h src/sud_trampoline_abi.h | build
 	$(CC) $(TOOL_CFLAGS) tools/sud-attest-check.c -o $@
 
-build/sud-attest-verify: tools/sud-attest-verify.c include/sud_attest_ipc.h | build
-	$(CC) $(TOOL_CFLAGS) tools/sud-attest-verify.c -o $@ -lcrypto
+build/sud-attest-verify: tools/sud-attest-verify.c build/libogi_verify.a build/libogi_client.a include/ogi_verify.h include/ogi_client.h include/sud_attest_ipc.h | build
+	$(CC) $(TOOL_CFLAGS) tools/sud-attest-verify.c build/libogi_verify.a build/libogi_client.a -o $@ -lcrypto
 
 build/mock_vendor_ac: examples/mock_vendor_ac.c build/libogi_client.a include/ogi_client.h third_party/eac-ebpf/Kernel/ProcessProtectionEvents.h | build
 	$(CC) $(TOOL_CFLAGS) examples/mock_vendor_ac.c build/libogi_client.a -o $@
 
-build/test_attest_security: tests/test_attest_security.c build/libogi_client.a include/ogi_client.h include/sud_posture.h third_party/eac-ebpf/Kernel/ProcessProtectionEvents.h | build
-	$(CC) $(TOOL_CFLAGS) tests/test_attest_security.c build/libogi_client.a -o $@
+build/test_attest_security: tests/test_attest_security.c build/libogi_client.a build/libogi_verify.a include/ogi_client.h include/ogi_verify.h include/sud_posture.h third_party/eac-ebpf/Kernel/ProcessProtectionEvents.h | build
+	$(CC) $(TOOL_CFLAGS) tests/test_attest_security.c build/libogi_client.a build/libogi_verify.a -o $@ -lcrypto
 
 daemon: build build/sud-attestd
 
@@ -97,6 +122,25 @@ build/sud-attestd: daemon/attestd.c include/sud_attest_ipc.h include/sud_posture
 
 manifest: libsud_fastret.so | build
 	bash scripts/patch_proton_dt_needed.sh --manifest build/libsud_fastret.manifest
+
+install: all tools daemon
+	install -d "$(DESTDIR)$(INCLUDEDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(PKGCONFIGDIR)" \
+	           "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(SBINDIR)" \
+	           "$(DESTDIR)$(SYSTEMDDIR)" "$(DESTDIR)$(SYSUSERSDIR)"
+	install -m 0644 include/ogi_client.h include/ogi_verify.h include/sud_attest_ipc.h \
+	                include/sud_posture.h third_party/eac-ebpf/Kernel/ProcessProtectionEvents.h \
+	                "$(DESTDIR)$(INCLUDEDIR)/"
+	install -m 0644 build/libogi_client.a build/libogi_verify.a "$(DESTDIR)$(LIBDIR)/"
+	install -m 0755 build/libogi_client.so.1 libsud_fastret.so "$(DESTDIR)$(LIBDIR)/"
+	ln -sf libogi_client.so.1 "$(DESTDIR)$(LIBDIR)/libogi_client.so"
+	install -m 0644 build/ogi-client.pc build/ogi-verify.pc "$(DESTDIR)$(PKGCONFIGDIR)/"
+	install -m 0755 build/sud-attest-check build/sud-attest-verify "$(DESTDIR)$(BINDIR)/"
+	install -m 0755 build/sud-attestd "$(DESTDIR)$(SBINDIR)/"
+	install -m 0644 daemon/sud-attestd.service daemon/sud-attestd.socket "$(DESTDIR)$(SYSTEMDDIR)/"
+	install -m 0644 daemon/sysusers-ogi.conf "$(DESTDIR)$(SYSUSERSDIR)/ogi.conf"
+
+vendor-report: all tools
+	bash scripts/vendor_report.sh
 
 test: libsud_fastret.so test_correctness
 	./test_correctness
@@ -129,4 +173,4 @@ clean:
 	rm -rf libsud_fastret.so bench_sud test_correctness test_kernel_security test_userspace_security build
 	$(MAKE) -C $(EAC_EBPF_DIR) clean 2>/dev/null || true
 
-.PHONY: all bpf tools daemon manifest test test-security test-attest verify verify-kernel bench clean
+.PHONY: all bpf tools daemon manifest install vendor-report test test-security test-attest verify verify-kernel bench clean

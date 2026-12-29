@@ -137,10 +137,12 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["verified"] is True, d
 assert d["mode"] == "tpm2_ecdsa_p256", d
+assert d["claims_bound"] is True, d
 assert d["pcr_count"] == 8, d
 assert len(d["ak_sha256"]) == 64 and len(d["pcr_digest"]) == 64, d
-print(f"[PASS] Remote OpenSSL verifier validated offline .ogiq bundle (mode={d['mode']}, ak={d['ak_sha256'][:16]}...)")
+print(f"[PASS] Remote OpenSSL verifier validated offline .ogiq bundle (mode={d['mode']}, claims_bound=True, ak={d['ak_sha256'][:16]}...)")
 PY
+    "$REPO_ROOT/build/test_attest_security" --socket "$SOCK_TPM" --max-per-uid 4
     "$REPO_ROOT/build/mock_vendor_ac" --socket "$SOCK_TPM" --lock-file "$REPO_ROOT/libsud_fastret.so"
     kill "$DAEMON_PID" 2>/dev/null || true
     wait "$DAEMON_PID" 2>/dev/null || true

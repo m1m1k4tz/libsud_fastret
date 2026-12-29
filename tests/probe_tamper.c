@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -121,7 +122,46 @@ int main(int argc, char **argv)
     printf("[PASS] External open(%s) blocked with errno=%d (%s) by eac-ebpf\n",
            mem_path, mem_err, strerror(mem_err));
 
-    /* 2. SERVICE denial: PTRACE_ATTACH against sud-attestd ServiceTgid */
+    /* 1b. GAME denial: process_vm_readv + process_vm_writev (cross-process memory R/W) */
+    {
+        uint64_t scratch = 0;
+        struct iovec local_iov = { .iov_base = &scratch, .iov_len = sizeof(scratch) };
+        struct iovec remote_iov = { .iov_base = (void *)0x400000UL, .iov_len = sizeof(scratch) };
+
+        errno = 0;
+        ssize_t rrc = syscall(SYS_process_vm_readv, target, &local_iov, 1UL, &remote_iov, 1UL, 0UL);
+        int rerr = errno;
+        if (rrc >= 0) {
+            fprintf(stderr, "[FAIL] process_vm_readv to protected pid=%d unexpectedly SUCCEEDED!\n",
+                    (int)target);
+            return 1;
+        }
+        if (rerr != EPERM) {
+            fprintf(stderr, "[FAIL] process_vm_readv to pid=%d failed with errno=%d (%s), expected EPERM\n",
+                    (int)target, rerr, strerror(rerr));
+            return 1;
+        }
+        printf("[PASS] External process_vm_readv to pid=%d blocked with EPERM by eac-ebpf\n",
+               (int)target);
+
+        errno = 0;
+        ssize_t wrc = syscall(SYS_process_vm_writev, target, &local_iov, 1UL, &remote_iov, 1UL, 0UL);
+        int werr = errno;
+        if (wrc >= 0) {
+            fprintf(stderr, "[FAIL] process_vm_writev to protected pid=%d unexpectedly SUCCEEDED!\n",
+                    (int)target);
+            return 1;
+        }
+        if (werr != EPERM) {
+            fprintf(stderr, "[FAIL] process_vm_writev to pid=%d failed with errno=%d (%s), expected EPERM\n",
+                    (int)target, werr, strerror(werr));
+            return 1;
+        }
+        printf("[PASS] External process_vm_writev to pid=%d blocked with EPERM by eac-ebpf\n",
+               (int)target);
+    }
+
+    /* 2. SERVICE denial: PTRACE_ATTACH + process_vm_readv against sud-attestd ServiceTgid */
     if (service_pid > 1) {
         errno = 0;
         long spt = ptrace(PTRACE_ATTACH, service_pid, NULL, NULL);
@@ -138,6 +178,20 @@ int main(int argc, char **argv)
             return 1;
         }
         printf("[PASS] External PTRACE_ATTACH to ServiceTgid=%d blocked with EPERM by eac-ebpf\n",
+               (int)service_pid);
+
+        uint64_t scratch = 0;
+        struct iovec local_iov = { .iov_base = &scratch, .iov_len = sizeof(scratch) };
+        struct iovec remote_iov = { .iov_base = (void *)0x400000UL, .iov_len = sizeof(scratch) };
+        errno = 0;
+        ssize_t srrc = syscall(SYS_process_vm_readv, service_pid, &local_iov, 1UL, &remote_iov, 1UL, 0UL);
+        int srerr = errno;
+        if (srrc >= 0 || srerr != EPERM) {
+            fprintf(stderr, "[FAIL] process_vm_readv to ServiceTgid=%d returned %zd errno=%d, expected EPERM\n",
+                    (int)service_pid, srrc, srerr);
+            return 1;
+        }
+        printf("[PASS] External process_vm_readv to ServiceTgid=%d blocked with EPERM by eac-ebpf\n",
                (int)service_pid);
     }
 
