@@ -1,0 +1,22 @@
+[Unit]
+Description=libsud_fastret Open-Source eBPF Process Protection & Attestation Daemon
+Documentation=https://github.com/m1m1k4tz/libsud_fastret
+Requires=sud-attestd.socket
+After=sud-attestd.socket local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/sud-attestd --systemd
+RuntimeDirectory=sud-attestd
+RuntimeDirectoryMode=0755
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

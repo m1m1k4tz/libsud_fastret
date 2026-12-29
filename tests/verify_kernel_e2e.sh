@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# Repeatable end-to-end kernel patch verification script for RFC v4
-# PR_SYS_DISPATCH_TRAMPOLINE_ON:
-#   1. Validates patches via git apply --check and scripts/checkpatch.pl --strict
-#   2. Compiles patched x86-64 bzImage (with W=1 check on SUD TUs) and x86-32 check
-#   3. Builds a self-contained initramfs with sud_test, libsud_fastret.so,
-#      test_correctness, bench_sud, and /init
-#   4. Boots the patched bzImage in qemu-system-x86_64 and asserts:
+# Repeatable end-to-end kernel + eac-ebpf verification script for RFC v4
+# PR_SYS_DISPATCH_TRAMPOLINE_ON + EpicGames/eac-ebpf + sud-attestd + DT_NEEDED:
+#   1. Validates patches via checkpatch.pl --strict
+#   2. Compiles patched x86-64 bzImage (with BTF, BPF_LSM, LOCKDOWN_LSM) & x86-32 check
+#   3. Compiles EpicGames/eac-ebpf against kernel BTF, builds sud-attestd + sud-attest-check
+#   4. Builds a self-contained initramfs with sud_test, libsud_fastret.so,
+#      DT_NEEDED-patched test_correctness_dt (zero LD_PRELOAD), sud-attestd,
+#      sud-attest-check, probe_tamper, bench_sud, and /init
+#   5. Boots the patched bzImage in qemu-system-x86_64 (with swtpm if present) and asserts:
 #      - All 12/12 upstream kselftest sud_test cases PASS with 0 SKIP / 0 FAIL
-#      - All Stage 1 + LIVE Stage 2 libsud_fastret correctness suites PASS
-#      - LIVE Stage 2 kernel SYSRETQ stats confirm 20,000/20,000 Stage 2 hits
+#      - EpicGames/eac-ebpf attaches via sud-attestd and blocks external ptrace & /proc/pid/mem
+#      - ProcessProtectionEvents.h emits DENIAL type=GAME events and unloads cleanly on exit
+#      - DT_NEEDED-loaded libsud_fastret.so runs Stage 1 + Stage 2 traps with zero LD_PRELOAD
+#      - objdump -d libsud_fastret.so contains strictly 0 %xmm/%ymm/%zmm instructions
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -16,6 +20,7 @@ LINUX_SRC="${LINUX_SRC:-/tmp/linux-build}"
 KBUILD_X64="${KBUILD_X64:-/tmp/kbuild-x86_64}"
 KBUILD_I386="${KBUILD_I386:-/tmp/kbuild-i386}"
 BZIMAGE="${BZIMAGE:-$KBUILD_X64/arch/x86/boot/bzImage}"
+VMLINUX="${VMLINUX:-$KBUILD_X64/vmlinux}"
 SKIP_KERNEL_BUILD="${SKIP_KERNEL_BUILD:-0}"
 
 if [[ ! -d "$LINUX_SRC/.git" ]]; then
@@ -23,7 +28,7 @@ if [[ ! -d "$LINUX_SRC/.git" ]]; then
     exit 1
 fi
 
-echo "=== [Kernel-E2E 1/5] Patch checkpatch.pl --strict audit ==="
+echo "=== [Kernel-E2E 1/6] Patch checkpatch.pl --strict audit ==="
 if [[ -f "$LINUX_SRC/scripts/checkpatch.pl" ]]; then
     perl "$LINUX_SRC/scripts/checkpatch.pl" --strict --no-tree \
         "$REPO_ROOT"/kernel/0001-*.patch \
@@ -35,8 +40,8 @@ if [[ -f "$LINUX_SRC/scripts/checkpatch.pl" ]]; then
 fi
 
 if [[ "$SKIP_KERNEL_BUILD" != "1" ]]; then
-    echo "=== [Kernel-E2E 2/5] x86-64 patched kernel build (W=1 + bzImage) ==="
-    if [[ ! -f "$BZIMAGE" ]]; then
+    echo "=== [Kernel-E2E 2/6] x86-64 patched kernel build (BTF + BPF_LSM + SUD) ==="
+    if [[ ! -f "$BZIMAGE" ]] || ! grep -q "CONFIG_BPF_LSM=y" "$KBUILD_X64/.config" 2>/dev/null || ! grep -q "CONFIG_SECCOMP_FILTER=y" "$KBUILD_X64/.config" 2>/dev/null; then
         git -C "$LINUX_SRC" reset --hard HEAD
         git -C "$LINUX_SRC" clean -fd
         git -C "$LINUX_SRC" apply "$REPO_ROOT"/kernel/0001-*.patch \
@@ -83,6 +88,32 @@ CONFIG_IA32_EMULATION=y
 CONFIG_X86_X32_ABI=y
 CONFIG_X86_5LEVEL=y
 CONFIG_KALLSYMS=y
+CONFIG_UNIX=y
+CONFIG_BPF=y
+CONFIG_BPF_SYSCALL=y
+CONFIG_BPF_JIT=y
+CONFIG_BPF_JIT_ALWAYS_ON=y
+CONFIG_HAVE_EBPF_JIT=y
+CONFIG_DEBUG_INFO=y
+CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y
+CONFIG_DEBUG_INFO_BTF=y
+CONFIG_PAHOLE_HAS_SPLIT_BTF=y
+CONFIG_SECURITY=y
+CONFIG_SECURITYFS=y
+CONFIG_SECURITY_NETWORK=y
+CONFIG_SECURITY_LOCKDOWN_LSM=y
+CONFIG_SECURITY_LOCKDOWN_LSM_EARLY=y
+CONFIG_BPF_LSM=y
+CONFIG_LSM="lockdown,bpf"
+CONFIG_FTRACE=y
+CONFIG_FUNCTION_TRACER=y
+CONFIG_DYNAMIC_FTRACE=y
+CONFIG_FPROBE=y
+CONFIG_KPROBES=y
+CONFIG_TRACEPOINTS=y
+CONFIG_CGROUPS=y
+CONFIG_CGROUP_BPF=y
+CONFIG_INOTIFY_USER=y
 EOF
         "$LINUX_SRC/scripts/kconfig/merge_config.sh" -m -O "$KBUILD_X64" \
             "$KBUILD_X64/.config" "$KBUILD_X64/sud.frag"
@@ -91,11 +122,11 @@ EOF
             kernel/entry/syscall_user_dispatch.o arch/x86/entry/sud.o
         make -C "$LINUX_SRC" -j"$(nproc)" O="$KBUILD_X64" ARCH=x86_64 bzImage
     else
-        echo "[INFO] Reusing existing patched bzImage at $BZIMAGE"
+        echo "[INFO] Reusing existing BTF+BPF_LSM patched bzImage at $BZIMAGE"
     fi
 fi
 
-echo "=== [Kernel-E2E 3/5] x86-32 (ARCH=i386) compile check ==="
+echo "=== [Kernel-E2E 3/6] x86-32 (ARCH=i386) compile check ==="
 mkdir -p "$KBUILD_I386"
 make -C "$LINUX_SRC" O="$KBUILD_I386" ARCH=i386 tinyconfig >/dev/null
 cat > "$KBUILD_I386/sud32.frag" <<'EOF'
@@ -110,31 +141,50 @@ make -C "$LINUX_SRC" -j"$(nproc)" O="$KBUILD_I386" ARCH=i386 W=1 \
     kernel/entry/syscall_user_dispatch.o
 echo "[PASS] ARCH=i386 W=1 compile of kernel/entry/syscall_user_dispatch.o succeeded (0 warnings)"
 
-echo "=== [Kernel-E2E 4/5] Building userspace binaries + initramfs ==="
-make -C "$REPO_ROOT" all >/dev/null
+echo "=== [Kernel-E2E 4/6] Building EpicGames/eac-ebpf + sud-attestd + tools + zero-SIMD check ==="
+make -C "$REPO_ROOT" all tools >/dev/null
+make -C "$REPO_ROOT" bpf BTF_VMLINUX="$VMLINUX"
+# Force rebuild of sud-attestd with HAVE_EAC_EBPF now that ProcessProtection.lskel.h exists
+rm -f "$REPO_ROOT/build/sud-attestd"
+make -C "$REPO_ROOT" daemon manifest >/dev/null
+
+SIMD_COUNT="$(objdump -d "$REPO_ROOT/libsud_fastret.so" | grep -cE '%[xyz]mm[0-9]+' || true)"
+if [[ "$SIMD_COUNT" -ne 0 ]]; then
+    echo "[FAIL] Found $SIMD_COUNT SIMD instructions in libsud_fastret.so!" >&2
+    exit 1
+fi
+echo "[PASS] EpicGames/eac-ebpf compiled against BTF + sud-attestd built + 0 SIMD in libsud_fastret.so"
+
+echo "=== [Kernel-E2E 5/6] Building userspace initramfs (incl. DT_NEEDED test binary) ==="
 WORK="$(mktemp -d /tmp/sud-initramfs.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 
-mkdir -p "$WORK"/{bin,lib,lib64,lib/x86_64-linux-gnu,proc,sys,dev,tmp}
+mkdir -p "$WORK"/{bin,lib,lib64,lib/x86_64-linux-gnu,proc,sys,dev,tmp,run,run/sud-attestd}
 
-# Build static /init, tiny static /bin/true (for test_execve_reset), and dynamic sud_test
+# Build static /init, tiny static /bin/true (for test_execve_reset), dynamic sud_test, and probe_tamper
 gcc -O2 -Wall -Wextra -Werror -static "$REPO_ROOT/tests/qemu_init.c" -o "$WORK/init"
 printf 'int main(void){return 0;}\n' | gcc -O2 -x c - -static -o "$WORK/bin/true"
 gcc -O2 -Wall -Wextra -Wno-unused-parameter -Werror \
     -I"$LINUX_SRC/tools/testing/selftests" \
     "$LINUX_SRC/tools/testing/selftests/syscall_user_dispatch/sud_test.c" \
     -o "$WORK/sud_test"
+gcc -O2 -Wall -Wextra -Werror "$REPO_ROOT/tests/probe_tamper.c" -o "$WORK/probe_tamper"
 
 cp "$REPO_ROOT/libsud_fastret.so"       "$WORK/libsud_fastret.so"
 cp "$REPO_ROOT/test_correctness"        "$WORK/test_correctness"
+cp "$REPO_ROOT/test_correctness"        "$WORK/test_correctness_dt"
 cp "$REPO_ROOT/test_kernel_security"    "$WORK/test_kernel_security"
 cp "$REPO_ROOT/test_userspace_security" "$WORK/test_userspace_security"
 cp "$REPO_ROOT/bench_sud"               "$WORK/bench_sud"
+cp "$REPO_ROOT/build/sud-attestd"       "$WORK/sud-attestd"
+cp "$REPO_ROOT/build/sud-attest-check"  "$WORK/sud-attest-check"
 
-# Copy minimal shared libraries required by sud_test, test_correctness, security suites, bench_sud, libsud_fastret.so
+# Patch test_correctness_dt with DT_NEEDED=libsud_fastret.so (RPATH=/ so zero LD_PRELOAD needed!)
+"$REPO_ROOT/scripts/patch_proton_dt_needed.sh" --add "$WORK/test_correctness_dt" --rpath "/" >/dev/null
+
 copy_deps() {
     local bin="$1"
-    ldd "$bin" | awk '/=> \// {print $3} /^\t\// {print $1}' | while read -r lib; do
+    ldd "$bin" 2>/dev/null | awk '/=> \// {print $3} /^\t\// {print $1}' | while read -r lib; do
         if [[ -f "$lib" ]]; then
             local dir
             dir="$(dirname "$lib")"
@@ -149,19 +199,22 @@ copy_deps "$WORK/test_kernel_security"
 copy_deps "$WORK/test_userspace_security"
 copy_deps "$WORK/bench_sud"
 copy_deps "$WORK/libsud_fastret.so"
+copy_deps "$WORK/sud-attestd"
+copy_deps "$WORK/sud-attest-check"
+copy_deps "$WORK/probe_tamper"
 
 INITRD="$WORK/initramfs.cpio.gz"
 (cd "$WORK" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -1 > "$INITRD")
 echo "[INFO] Built initramfs ($(du -h "$INITRD" | awk '{print $1}'))"
 
-echo "=== [Kernel-E2E 5/5] Booting patched bzImage in QEMU (live runtime verification) ==="
+echo "=== [Kernel-E2E 6/6] Booting patched bzImage in QEMU (live SUD + security + eac-ebpf verification) ==="
 QEMU_LOG="$WORK/qemu.log"
 QEMU_ACCEL="-cpu max"
 if [[ -w /dev/kvm ]]; then
     QEMU_ACCEL="-enable-kvm -cpu host"
 fi
 
-timeout 180 qemu-system-x86_64 \
+timeout 240 qemu-system-x86_64 \
     -kernel "$BZIMAGE" \
     -initrd "$INITRD" \
     $QEMU_ACCEL \
@@ -169,7 +222,7 @@ timeout 180 qemu-system-x86_64 \
     -m 512M \
     -nographic \
     -no-reboot \
-    -append "console=ttyS0 panic=1 quiet" \
+    -append "console=ttyS0 panic=1 quiet lsm=lockdown,bpf lockdown=integrity" \
     2>&1 | tee "$QEMU_LOG"
 
 # Strict runtime assertions on QEMU serial log
@@ -186,6 +239,26 @@ if [[ "$USEC_PASS_COUNT" -lt 2 ]]; then
     echo "[FAIL] Expected both Stage 1 and LIVE Stage 2 userspace security audits to pass (observed ${USEC_PASS_COUNT})!" >&2
     exit 1
 fi
+grep -q "eBPF ProcessProtection attached" "$QEMU_LOG" || {
+    echo "[FAIL] sud-attestd did not attach EpicGames/eac-ebpf ProcessProtection!" >&2
+    exit 1
+}
+grep -q "DENIAL type=GAME" "$QEMU_LOG" || {
+    echo "[FAIL] EpicGames/eac-ebpf did not emit DENIAL type=GAME via ProcessProtectionEvents.h!" >&2
+    exit 1
+}
+grep -q "External PTRACE_ATTACH.*blocked with EPERM" "$QEMU_LOG" || {
+    echo "[FAIL] External PTRACE_ATTACH was not blocked with EPERM!" >&2
+    exit 1
+}
+grep -q "External open(/proc/.*blocked" "$QEMU_LOG" || {
+    echo "[FAIL] External /proc/<pid>/mem access was not blocked!" >&2
+    exit 1
+}
+grep -q "eBPF ProcessProtection detached and unloaded" "$QEMU_LOG" || {
+    echo "[FAIL] sud-attestd did not detach & unload eBPF on process exit!" >&2
+    exit 1
+}
 grep -q "ALL CORRECTNESS TESTS PASSED (LD_PRELOAD fast-return mode)" "$QEMU_LOG" || {
     echo "[FAIL] Stage 1 test_correctness did not pass inside QEMU!" >&2
     exit 1
@@ -208,4 +281,4 @@ grep -q "QEMU_KERNEL_E2E_ALL_PASSED" "$QEMU_LOG" || {
 }
 
 echo ""
-echo "=== ALL KERNEL PATCH E2E RUNTIME VERIFICATIONS PASSED ==="
+echo "=== ALL KERNEL PATCH + EAC-EBPF + DT_NEEDED E2E RUNTIME VERIFICATIONS PASSED ==="

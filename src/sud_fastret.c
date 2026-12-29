@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "pe_ssn.h"
 #include "sud_trampoline_abi.h"
+#include "../include/sud_attest_ipc.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -14,8 +15,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/ucontext.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -937,6 +941,92 @@ int __sigaction(int signum, const struct sigaction *act, struct sigaction *oldac
     return sigaction_impl(signum, act, oldact);
 }
 
+static bool     g_attest_registered = false;
+static uint32_t g_attest_posture_mask = 0;
+static uint32_t g_attest_ebpf_active = 0;
+static uint64_t g_attest_cookie = 0;
+
+int sud_fastret_get_attest_state(uint32_t *posture_mask,
+                                 uint32_t *ebpf_active,
+                                 uint64_t *cookie)
+{
+    if (!g_attest_registered) {
+        return 0;
+    }
+    if (posture_mask) *posture_mask = g_attest_posture_mask;
+    if (ebpf_active)  *ebpf_active  = g_attest_ebpf_active;
+    if (cookie)       *cookie       = g_attest_cookie;
+    return 1;
+}
+
+static void sud_attest_handshake(bool want_stage2)
+{
+    const char *sock_path = getenv("SUD_ATTEST_SOCK");
+    if (!sock_path || !sock_path[0]) {
+        sock_path = SUD_ATTEST_DEFAULT_SOCK;
+    }
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t slen = strlen(sock_path);
+    if (slen == 0 || slen >= sizeof(addr.sun_path)) {
+        return;
+    }
+    memcpy(addr.sun_path, sock_path, slen + 1);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return;
+    }
+
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return;
+    }
+
+    struct sud_attest_req req;
+    memset(&req, 0, sizeof(req));
+    req.magic   = SUD_ATTEST_IPC_MAGIC;
+    req.version = SUD_ATTEST_IPC_VERSION;
+    req.op      = SUD_ATTEST_OP_REGISTER;
+    req.flags   = SUD_ATTEST_FLAG_QUOTE | (want_stage2 ? SUD_ATTEST_FLAG_STAGE2 : 0U);
+    req.pid     = (uint32_t)getpid();
+
+    /* Populate nonce from monotonic clock + pid without touching SIMD */
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        uint64_t seed = ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec ^ ((uint64_t)req.pid << 17);
+        for (int i = 0; i < 4; i++) {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            uint64_t v = seed * 0x2545F4914F6CDD1DULL;
+            memcpy(&req.nonce[i * 8], &v, sizeof(v));
+        }
+    }
+
+    if (send(fd, &req, sizeof(req), MSG_NOSIGNAL) == (ssize_t)sizeof(req)) {
+        struct sud_attest_resp resp;
+        ssize_t n = recv(fd, &resp, sizeof(resp), 0);
+        if (n == (ssize_t)sizeof(resp) &&
+            resp.magic == SUD_ATTEST_IPC_MAGIC &&
+            resp.version == SUD_ATTEST_IPC_VERSION &&
+            resp.status == SUD_ATTEST_STATUS_OK) {
+            g_attest_registered   = true;
+            g_attest_posture_mask = resp.posture_mask;
+            g_attest_ebpf_active  = resp.ebpf_active;
+            g_attest_cookie       = resp.cookie;
+        }
+    }
+
+    close(fd);
+}
+
 __attribute__((constructor))
 static void sud_fastret_init(void)
 {
@@ -1001,6 +1091,12 @@ static void sud_fastret_init(void)
         }
         sigaction_unlock();
     }
+
+    /* Opt-in attestation daemon IPC handshake (zero overhead when unset) */
+    const char *attest_env = getenv("SUD_FASTRET_ATTEST");
+    if (attest_env && attest_env[0] == '1') {
+        sud_attest_handshake(g_try_stage2);
+    }
 }
 
 __attribute__((destructor))
@@ -1012,13 +1108,17 @@ static void sud_fastret_fini(void)
     uint64_t fp = __atomic_load_n(&g_fastpath_hits, __ATOMIC_RELAXED);
     uint64_t s2 = __atomic_load_n(&g_stage2_hits, __ATOMIC_RELAXED);
     uint64_t fb = __atomic_load_n(&g_fallback_hits, __ATOMIC_RELAXED);
-    if (fp == 0 && fb == 0) {
+    if (fp == 0 && fb == 0 && !g_attest_registered) {
         return;
     }
 
     fprintf(stderr, "\n[libsud_fastret] === SUD Direct Syscall Profile (PID %d) ===\n", getpid());
     fprintf(stderr, "[libsud_fastret] SSN Source                    : %s\n",
             g_ssn_table.discovered_from_pe ? "ntdll.dll PE exports" : "Win10/11 defaults");
+    if (g_attest_registered) {
+        fprintf(stderr, "[libsud_fastret] Attestation Daemon            : active (ebpf=%u posture=0x%02x cookie=0x%016lx)\n",
+                g_attest_ebpf_active, g_attest_posture_mask, (unsigned long)g_attest_cookie);
+    }
     fprintf(stderr, "[libsud_fastret] Fast-Return Hits (0 sigreturn): %lu\n", (unsigned long)fp);
     if (s2 > 0) {
         fprintf(stderr, "[libsud_fastret]   of which Stage 2 Trampoline : %lu\n", (unsigned long)s2);

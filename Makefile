@@ -1,12 +1,32 @@
 CC      ?= gcc
+CLANG   ?= clang
 CFLAGS  := -O3 -march=native -mgeneral-regs-only -Wall -Wextra -Werror -fPIC -fno-stack-protector
 LDFLAGS := -shared -ldl -Wl,-z,relro,-z,now
 TEST_CFLAGS := -O2 -Wall -Wextra -Werror
+TOOL_CFLAGS := -O2 -Wall -Wextra -Werror
+
+BPFTOOL ?= $(shell if bpftool version >/dev/null 2>&1; then command -v bpftool; \
+                   else ls -1 /usr/lib/linux-tools/*/bpftool 2>/dev/null | head -n1; fi)
+BTF_VMLINUX ?= $(shell if [ -r /sys/kernel/btf/vmlinux ]; then echo /sys/kernel/btf/vmlinux; \
+                       elif [ -r /tmp/kbuild-x86_64/vmlinux ]; then echo /tmp/kbuild-x86_64/vmlinux; fi)
+
+EAC_EBPF_DIR := third_party/eac-ebpf/Kernel
+EAC_EBPF_OBJ := $(EAC_EBPF_DIR)/ProcessProtection.bpf.o
+EAC_EBPF_LSKEL := $(EAC_EBPF_DIR)/ProcessProtection.lskel.h
+EAC_EBPF_SKEL := build/ProcessProtection.skel.h
+
+HAVE_TSS2 := $(shell pkg-config --exists tss2-esys tss2-tctildr 2>/dev/null && echo 1 || echo 0)
+DAEMON_CFLAGS := -O2 -Wall -Wextra -Werror
+DAEMON_LDFLAGS :=
+ifeq ($(HAVE_TSS2),1)
+DAEMON_CFLAGS += -DHAVE_TPM2_TSS $(shell pkg-config --cflags tss2-esys tss2-tctildr)
+DAEMON_LDFLAGS += $(shell pkg-config --libs tss2-esys tss2-tctildr)
+endif
 
 all: libsud_fastret.so bench_sud test_correctness test_kernel_security test_userspace_security
 
-libsud_fastret.so: src/sud_fastret.c src/pe_ssn.c src/trampoline_x86_64.S
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+libsud_fastret.so: src/sud_fastret.c src/pe_ssn.c src/trampoline_x86_64.S include/sud_attest_ipc.h
+	$(CC) $(CFLAGS) src/sud_fastret.c src/pe_ssn.c src/trampoline_x86_64.S -o $@ $(LDFLAGS)
 
 bench_sud: tests/bench_sud.c
 	$(CC) -O3 -Wall -Wextra -Werror $< -o $@ -ldl
@@ -20,6 +40,33 @@ test_kernel_security: tests/test_kernel_security.c
 test_userspace_security: tests/test_userspace_security.c
 	$(CC) $(TEST_CFLAGS) $< -o $@ -ldl -pthread
 
+build:
+	mkdir -p build
+
+bpf: | build
+	@if [ -z "$(BPFTOOL)" ]; then echo "[ERROR] bpftool not found" >&2; exit 1; fi
+	@if [ -z "$(BTF_VMLINUX)" ]; then echo "[ERROR] No BTF vmlinux found (set BTF_VMLINUX=...)" >&2; exit 1; fi
+	$(BPFTOOL) btf dump file "$(BTF_VMLINUX)" format c > $(EAC_EBPF_DIR)/vmlinux.h
+	$(MAKE) -C $(EAC_EBPF_DIR) CLANG="$(CLANG)" BPFTOOL="$(BPFTOOL)" all
+	$(BPFTOOL) gen skeleton $(EAC_EBPF_OBJ) > $(EAC_EBPF_SKEL)
+
+tools: build build/sud-attest-check
+
+build/sud-attest-check: tools/sud-attest-check.c include/sud_posture.h include/sud_attest_ipc.h src/sud_trampoline_abi.h | build
+	$(CC) $(TOOL_CFLAGS) tools/sud-attest-check.c -o $@
+
+daemon: build build/sud-attestd
+
+build/sud-attestd: daemon/attestd.c include/sud_attest_ipc.h include/sud_posture.h third_party/eac-ebpf/Kernel/ProcessProtectionEvents.h | build
+	@if [ -f "$(EAC_EBPF_SKEL)" ]; then \
+		$(CC) $(DAEMON_CFLAGS) -DHAVE_EAC_EBPF daemon/attestd.c -o $@ -lbpf -lelf -lz $(DAEMON_LDFLAGS); \
+	else \
+		$(CC) $(DAEMON_CFLAGS) daemon/attestd.c -o $@ $(DAEMON_LDFLAGS); \
+	fi
+
+manifest: libsud_fastret.so | build
+	bash scripts/patch_proton_dt_needed.sh --manifest build/libsud_fastret.manifest
+
 test: libsud_fastret.so test_correctness
 	./test_correctness
 	LD_PRELOAD=./libsud_fastret.so ./test_correctness --expect-fastret
@@ -28,10 +75,13 @@ test-security: libsud_fastret.so test_kernel_security test_userspace_security
 	LD_PRELOAD=./libsud_fastret.so ./test_userspace_security
 	./test_kernel_security
 
+test-attest: all tools daemon manifest
+	bash tests/test_attest.sh
+
 verify: libsud_fastret.so test_correctness test_kernel_security test_userspace_security
 	bash tests/verify_e2e.sh
 
-verify-kernel: all
+verify-kernel: all tools
 	bash tests/verify_kernel_e2e.sh
 
 bench: libsud_fastret.so bench_sud
@@ -45,6 +95,7 @@ bench: libsud_fastret.so bench_sud
 	SUD_FASTRET_STATS=1 LD_PRELOAD=./libsud_fastret.so ./bench_sud --stage2 500000
 
 clean:
-	rm -f libsud_fastret.so bench_sud test_correctness test_kernel_security test_userspace_security
+	rm -rf libsud_fastret.so bench_sud test_correctness test_kernel_security test_userspace_security build
+	$(MAKE) -C $(EAC_EBPF_DIR) clean 2>/dev/null || true
 
-.PHONY: all test test-security verify verify-kernel bench clean
+.PHONY: all bpf tools daemon manifest test test-security test-attest verify verify-kernel bench clean

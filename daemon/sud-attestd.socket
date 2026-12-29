@@ -1,0 +1,12 @@
+[Unit]
+Description=libsud_fastret Attestation Daemon Socket
+Documentation=https://github.com/m1m1k4tz/libsud_fastret
+
+[Socket]
+ListenStream=/run/sud-attestd/attest.sock
+SocketMode=0666
+DirectoryMode=0755
+Accept=no
+
+[Install]
+WantedBy=sockets.target

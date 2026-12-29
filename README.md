@@ -36,15 +36,20 @@ Loaded externally via `LD_PRELOAD`, keeping custom optimization logic completely
 
 ```bash
 make all            # Build libsud_fastret.so, bench_sud, and test_correctness (-Wall -Wextra -Werror)
+make bpf            # Build EpicGames/eac-ebpf (v0.1.0 / 4cceae9) against kernel BTF
+make daemon         # Build open-source systemd attestation & eBPF loader daemon (build/sud-attestd)
+make tools          # Build cross-distro pre-flight CLI (build/sud-attest-check)
+make manifest       # Generate SHA-256 DT_NEEDED runtime manifest (build/libsud_fastret.manifest)
 make test           # Run 13-suite correctness tests (baseline + LD_PRELOAD fast-return)
+make test-attest    # Run host attestation, DT_NEEDED (zero LD_PRELOAD), manifest, and IPC tests
 make verify         # Full host E2E verification (ELF/disasm audit, kill-switch, stats, strace rt_sigreturn == 0)
-make verify-kernel  # Patch checkpatch --strict, x86-64 + ARCH=i386 W=1 builds, live QEMU boot (sud_test + live Stage 2)
+make verify-kernel  # Patch checkpatch --strict, x86-64 + ARCH=i386 W=1 builds, live QEMU boot (sud_test + eac-ebpf + DT_NEEDED + Stage 2)
 make bench          # Run 500,000-call NtQueryPerformanceCounter benchmark
 ```
 
 ### Runtime Verification Highlights
 
-- **Disassembly audit:** `0` `%xmm/%ymm/%zmm` instructions across all of `libsud_fastret.so` and `0` `__tls_get_addr` calls in `fast_sigsys_handler`, `sud_fast_return_trampoline`, and `__sud_kernel_trampoline`.
+- **Disassembly audit:** `0` `%xmm/%ymm/%zmm` instructions across all of `libsud_fastret.so`, `0` `libbpf`/`libtss2` links in `libsud_fastret.so`, and `0` `__tls_get_addr` calls in `fast_sigsys_handler`, `sud_fast_return_trampoline`, and `__sud_kernel_trampoline`.
 - **13-test correctness suite (`tests/test_correctness.c` + `tests/probe_x86_64.S`):**
   1. `sigaction` / `__sigaction` interposition, transparent `oldact`/query, `SIG_DFL` reset, and zero signal-mask leak.
   2. 10,000 fast-returned traps preserving GPRs, `RSP`, `RFLAGS` (including `DF`), `MXCSR`, and `XMM0`–`XMM15`.
@@ -60,6 +65,13 @@ make bench          # Run 500,000-call NtQueryPerformanceCounter benchmark
   12. Synthetic minimal 64-bit PE `ntdll.dll` export scanning overriding shifted SSNs (`0x0131`, `0x0134`, `0x0146`, `0x015a`, `0x0119`).
   13. Stage 2 `__wine_sud_kernel_trampoline` simulated `SYSRETQ` arrival (10,000 GPR/`XMM0`–`XMM15`/`DF`/`MXCSR`/`RCX`/`R11` + 1,000 256-bit AVX `YMM0`–`YMM15` + cold `0x0199` fallback with `xsave64`/`fxsave64` preservation + `SUD_FASTRET_STAGE2=1` stock-kernel fallback).
 - **Kernel `strace` check:** `rt_sigreturn` count drops from `1150` (baseline) to `0` (fast-return) across 1,150 fast-path traps (`1000` QPC + `50` Delay + `100` Yield).
+
+## EpicGames/eac-ebpf Process Protection, Attestation Daemon & `DT_NEEDED` Packaging
+
+- **Vendored Submodule (`third_party/eac-ebpf/`, pinned to `v0.1.0` / `4cceae9`):** Preserves Epic Games' `GPL-2.0-only` license for `Kernel/*.bpf.c` and the `MIT` option for `Kernel/ProcessProtectionEvents.h`. Built directly via Epic's `Kernel/Makefile` against kernel BTF (`make bpf`).
+- **Open-Source `systemd` Attestation Daemon (`daemon/attestd.c`, `daemon/sud-attestd.{service,socket}`):** Compiled separately from `libsud_fastret.so` so `libbpf` and `tpm2-tss` never enter the game process. Supports `systemd` socket activation on `/run/sud-attestd/attest.sock`, attaches Epic's `ProcessProtection` BPF LSM hooks on registration, populates `ProtectedTgids` and `ProtectedMapIds`, drains `ProcessProtectionEvents.h` ring buffers (`DenialEvents`, `MappedFileEvents`, `ExecEvents`), computes nonced TPM 2.0 / TCG event log posture digests (with graceful fallback in non-TPM VMs), and detaches/unloads all eBPF links immediately via `pidfd` when the protected process exits.
+- **Cross-Distro Pre-Flight CLI (`tools/sud-attest-check.c`, `make tools`):** Zero-dependency CLI supporting human-readable and `--json` output across all 8 EAC Linux v2 host requirements (UEFI Secure Boot + `db`, TPM 2.0 + TCG event log, Kernel Lockdown, `bpf` + `lockdown` LSMs, `module.sig_enforce`, `kexec_load_disabled`, IOMMU `passthrough=0`, and Stage 2 SUD), with distro-specific remediation hints (`grubby` on Fedora Workstation, `rpm-ostree kargs` on Fedora Atomic/Bazzite, `update-grub` on Ubuntu/Debian, `sdboot-manage` on CachyOS/Arch).
+- **`DT_NEEDED` Runtime Packaging (`scripts/patch_proton_dt_needed.sh`, `make manifest`):** Uses `patchelf --add-needed libsud_fastret.so` (and `--remove-needed` to revert) plus SHA-256 manifest generation (`build/libsud_fastret.manifest`) so `libsud_fastret.so` loads natively without `LD_PRELOAD` or touching upstream Wine/Proton source code.
 
 ## Benchmark (Linux 6.18.65 x86_64, 500,000 `NtQueryPerformanceCounter` calls)
 
@@ -79,20 +91,22 @@ An upstream-style 3-patch RFC v4 series for Linux 6.x/7.x x86-64 is included und
 
 ### Live QEMU Patched-Kernel E2E Results (`make verify-kernel`)
 
-- **Compiler checks:** `x86_64` `W=1` (`kernel/entry/syscall_user_dispatch.o`, `arch/x86/entry/sud.o`, full `bzImage` with `CONFIG_X86_USER_SHADOW_STACK=y`, `CONFIG_X86_5LEVEL=y`, `CONFIG_IA32_EMULATION=y`, `CONFIG_X86_X32_ABI=y`, `CONFIG_CHECKPOINT_RESTORE=y`) and `ARCH=i386` `W=1` (`kernel/entry/syscall_user_dispatch.o`) — **0 errors, 0 warnings**.
-- **Upstream Linux kselftest `sud_test` (booted live on patched Linux 7.4.0+):** **`12 / 12` passed (`pass:12 fail:0 skip:0 error:0`)**.
-- **`libsud_fastret.so` live Stage 2 Kernel `SYSRETQ` correctness (`SUD_FASTRET_STAGE2=1`):** **`132,428 / 132,428` live Stage 2 trampoline hits + `147` cold fallbacks** across all 12 live suites (GPRs, `XMM0`–`XMM15`, 256-bit AVX `YMM0`–`YMM15`, `MXCSR`, `RFLAGS`/`DF`, `RCX`/`R11`, `0xC0000005` fault safety, `INCLUSIVE_ON`, `0x005a`/`0x0019`, PE64 SSN discovery).
-- **Live QEMU TCG benchmark (20,000 QPC calls on patched Linux 7.4.0+):** Baseline `38,606.1 ns/call` (`772.12 ms`) → Stage 1 `34,124.7 ns/call` (`682.49 ms`) → **LIVE Stage 2 Kernel `SYSRETQ` `1,849.9 ns/call` (`37.00 ms`, `20,000/20,000` Stage 2 hits — 20.9× speedup / -95.2% latency)**.
+- **Compiler checks:** `x86_64` `W=1` (`kernel/entry/syscall_user_dispatch.o`, `arch/x86/entry/sud.o`, full `bzImage` with `CONFIG_DEBUG_INFO_BTF=y`, `CONFIG_BPF_LSM=y`, `CONFIG_SECURITY_LOCKDOWN_LSM=y`, `CONFIG_X86_USER_SHADOW_STACK=y`, `CONFIG_X86_5LEVEL=y`, `CONFIG_IA32_EMULATION=y`, `CONFIG_X86_X32_ABI=y`, `CONFIG_CHECKPOINT_RESTORE=y`) and `ARCH=i386` `W=1` (`kernel/entry/syscall_user_dispatch.o`) — **0 errors, 0 warnings**.
+- **Upstream Linux kselftest `sud_test` (booted live on patched Linux 7.4.0+ with `lsm=lockdown,bpf lockdown=integrity`):** **`12 / 12` passed (`pass:12 fail:0 skip:0 error:0`)**.
+- **Live `EpicGames/eac-ebpf` + `sud-attestd` + `DT_NEEDED` (zero `LD_PRELOAD`):** `ProcessProtection.bpf.o` attached cleanly against live kernel BTF, protected both Stage 1 and Stage 2 `DT_NEEDED` targets (`1,150/1,150` fast-return / live Stage 2 `SYSRETQ` traps), blocked external `PTRACE_ATTACH` (`EPERM`) and `/proc/<pid>/mem` (`EACCES`/`EPERM`), emitted `DENIAL type=GAME` events through `ProcessProtectionEvents.h`, and detached/unloaded all eBPF links on process exit.
+- **`libsud_fastret.so` live Stage 2 Kernel `SYSRETQ` correctness (`SUD_FASTRET_STAGE2=1`):** **`132,428 / 132,428` live Stage 2 trampoline hits + `147` cold fallbacks** across all 12 live suites.
+- **Live QEMU TCG benchmark (20,000 QPC calls on patched Linux 7.4.0+):** Baseline `38,377.9 ns/call` (`767.56 ms`) → Stage 1 `30,618.2 ns/call` (`612.36 ms`) → **LIVE Stage 2 Kernel `SYSRETQ` `1,813.1 ns/call` (`36.26 ms`, `20,000/20,000` Stage 2 hits — 21.2× speedup / -95.3% latency)**.
 
 ## Environment Variables
 
-- `SUD_FASTRET_STATS=1` — Prints SSN source (`ntdll.dll PE exports` vs `Win10/11 defaults`), trapped Windows `Nt*` syscall hit counts, and Stage 1/2 fast-return vs fallback totals on process exit.
+- `SUD_FASTRET_STATS=1` — Prints SSN source (`ntdll.dll PE exports` vs `Win10/11 defaults`), attestation daemon status, trapped Windows `Nt*` syscall hit counts, and Stage 1/2 fast-return vs fallback totals on process exit.
 - `SUD_FASTRET_ENABLE=0` — Runtime kill-switch that forces all `SIGSYS` traps through Wine's original handler.
 - `SUD_FASTRET_STAGE2=1` — Attempts `PR_SYS_DISPATCH_TRAMPOLINE_ON` (`3`) kernel upgrade targeting `__wine_sud_kernel_trampoline`, falling back transparently to Stage 1 `SIGSYS` fast-return on stock kernels.
+- `SUD_FASTRET_ATTEST=1` — Opt-in constructor IPC handshake to `sud-attestd` (via `SUD_ATTEST_SOCK`, default `/run/sud-attestd/attest.sock`) to register the process under `EpicGames/eac-ebpf` and record boot posture.
 
 ## Using with Steam / Proton
 
-Place `libsud_fastret.so` inside a path visible to Steam's `pressure-vessel` container (such as the game's install folder or `~/.steam/steam/`) and set Steam Launch Options:
+Place `libsud_fastret.so` inside a path visible to Steam's `pressure-vessel` container (such as the game's install folder or `~/.steam/steam/`) and either patch via `DT_NEEDED` (`scripts/patch_proton_dt_needed.sh --add`) or set Steam Launch Options:
 
 ```bash
 SUD_FASTRET_STATS=1 LD_PRELOAD="/home/$USER/.steam/steam/libsud_fastret.so:$LD_PRELOAD" %command%

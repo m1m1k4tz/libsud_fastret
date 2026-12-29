@@ -1,0 +1,3 @@
+[submodule "third_party/eac-ebpf"]
+	path = third_party/eac-ebpf
+	url = https://github.com/EpicGames/eac-ebpf.git

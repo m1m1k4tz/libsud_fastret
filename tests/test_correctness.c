@@ -1488,6 +1488,9 @@ int main(int argc, char **argv)
 {
     bool fastpath_only = false;
     bool stage2_live = false;
+    int hold_ms = 0;
+    const char *ready_file = NULL;
+    const char *wait_file = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--expect-fastret") == 0) {
             g_expect_fastret = true;
@@ -1496,10 +1499,38 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--stage2-live") == 0) {
             stage2_live = true;
             g_expect_fastret = true;
+        } else if (strcmp(argv[i], "--hold-ms") == 0 && i + 1 < argc) {
+            hold_ms = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--ready-file") == 0 && i + 1 < argc) {
+            ready_file = argv[++i];
+        } else if (strcmp(argv[i], "--wait-file") == 0 && i + 1 < argc) {
+            wait_file = argv[++i];
         } else {
-            fprintf(stderr, "Usage: %s [--expect-fastret] [--fastpath-only] [--stage2-live]\n", argv[0]);
+            fprintf(stderr, "Usage: %s [--expect-fastret] [--fastpath-only] [--stage2-live] [--hold-ms <ms>] [--ready-file <p>] [--wait-file <p>]\n", argv[0]);
             return 2;
         }
+    }
+
+    if (ready_file) {
+        FILE *rf = fopen(ready_file, "w");
+        if (rf) {
+            fclose(rf);
+        }
+    }
+
+    if (wait_file) {
+        for (int w = 0; w < 200; w++) {
+            if (access(wait_file, F_OK) == 0) {
+                break;
+            }
+            struct timespec req = { .tv_sec = 0, .tv_nsec = 50000000L };
+            nanosleep(&req, NULL);
+        }
+    }
+
+    if (hold_ms > 0) {
+        struct timespec req = { .tv_sec = hold_ms / 1000, .tv_nsec = (hold_ms % 1000) * 1000000L };
+        nanosleep(&req, NULL);
     }
 
     find_libc_exec_region(&g_libc_exec_start, &g_libc_exec_len);
