@@ -1,6 +1,6 @@
 [Unit]
-Description=libsud_fastret Attestation Daemon Socket
-Documentation=https://github.com/m1m1k4tz/libsud_fastret
+Description=open-gaming-integrity Attestation Daemon Socket
+Documentation=https://github.com/m1m1k4tz/open-gaming-integrity
 
 [Socket]
 ListenStream=/run/sud-attestd/attest.sock

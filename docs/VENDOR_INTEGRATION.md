@@ -1,0 +1,81 @@
+# Vendor Integration & Clean-Room Architecture Guide
+
+This document explains how **anti-cheat vendors** (Epic Games/EAC, BattlEye, EA, Riot, Activision, etc.), **Linux distributions**, and **Wine/Proton ecosystem maintainers** can evaluate, audit, and reuse components of `open-gaming-integrity` while strictly respecting Wine’s clean-room policies and Linux kernel licensing boundaries.
+
+---
+
+## 1. Clean-Room & Ecosystem Boundaries
+
+`open-gaming-integrity` deliberately separates **three independent layers** so no proprietary anti-cheat code ever enters Wine or the Linux kernel, and no GPL-2.0 kernel/BPF code contaminates proprietary vendor user-space SDKs:
+
+1. **Upstream Linux Kernel Primitive (`kernel/0001..0003` — `GPL-2.0-only`):**
+   - Adds `PR_SYS_DISPATCH_TRAMPOLINE_ON` (`3`) to `PR_SET_SYSCALL_USER_DISPATCH`.
+   - **100% anti-cheat-agnostic:** benefits any x86-64 SUD consumer (Wine/Proton, emulators, binary translators, sandboxes) without embedding game or vendor concepts in the kernel.
+2. **Clean-Room User-Space SUD Evaluation Runtime (`src/` — `MIT`):**
+   - Decoupled from upstream Wine’s `ntdll.so` source tree (`0` patches to Wine).
+   - Evaluates Stage 1 (`SIGSYS` fast-return) and Stage 2 (`PR_SYS_DISPATCH_TRAMPOLINE_ON`) performance and ABI fidelity strictly against public Windows NT syscall conventions.
+3. **Out-of-Process Linux Integrity & Attestation Stack (`daemon/`, `tools/`, `include/` — `MIT`; `third_party/eac-ebpf/` — upstream `GPL-2.0-only` / `MIT`):**
+   - Keeps `CAP_BPF`, `libbpf`, and `libtss2` strictly outside the game process inside a `systemd`-activated daemon (`sud-attestd`).
+   - Reuses Epic Games’ open-source `EpicGames/eac-ebpf` (`v0.1.0`) BPF LSM hooks and `ProcessProtectionEvents.h` (`MIT` license option) verbatim.
+
+---
+
+## 2. Licensing Matrix for Commercial Legal Review
+
+| Path | License | Notes for Commercial Vendors |
+| :--- | :--- | :--- |
+| `src/`, `include/`, `daemon/`, `tools/`, `scripts/`, `tests/` | **MIT** ([`LICENSE`](../LICENSE)) | Permissive; IPC headers (`include/sud_attest_ipc.h`), posture library (`include/sud_posture.h`), and client logic may be reused or adapted freely. |
+| `third_party/eac-ebpf/Kernel/ProcessProtectionEvents.h` | **GPL-2.0-only OR MIT** | Dual-licensed by Epic Games specifically so closed-source user-space anti-cheat clients may include the event ABI under the `MIT` option. |
+| `third_party/eac-ebpf/Kernel/*.bpf.c`, `*.bpf.h` | **GPL-2.0-only** | Kernel BPF programs; must remain open-source under GPLv2 when distributed. Keeping BPF loading inside an open-source system service (`sud-attestd`) isolates GPLv2 from proprietary user-space vendor components. |
+| `kernel/0001..0003*.patch` | **GPL-2.0-only** (UAPI headers `GPL-2.0 WITH Linux-syscall-note`) | Standard Linux kernel submission licensing. |
+
+---
+
+## 3. Anti-Cheat Compatibility & Syscall Parity Guarantees
+
+Anti-cheat and anti-tamper modules frequently execute direct `syscall` instructions and cross-check timing, register state, and exception behavior. `libsud_fastret.so` enforces the following invariants (verified automatically by `tests/test_userspace_security.c` and `tests/test_correctness.c`):
+
+- **Zero Anti-Debug / Process-Query Spoofing:** Only four pure timing/scheduling syscalls are accelerated (`NtQueryPerformanceCounter`, `NtQuerySystemTime`, `NtDelayExecution`, `NtYieldExecution`). All `NtQueryInformationProcess`, memory, object, and security syscalls delegate untouched to Wine.
+- **Zero NTP Clock Skew (`CLOCK_MONOTONIC_RAW` Parity):** `NtQueryPerformanceCounter` prefers `CLOCK_MONOTONIC_RAW` (falling back to `CLOCK_MONOTONIC`) at 10 MHz (100 ns ticks)—matching Wine’s `monotonic_counter()` and `wineserver` tick source so direct-syscall QPC never drifts against `RtlQueryPerformanceCounter` or `GetTickCount64`.
+- **`NtQuerySystemTime` Parity:** Uses `CLOCK_REALTIME` with half-up rounding `(ts.tv_nsec + 50) / 100` to match Wine’s FILETIME conversion.
+- **Automatic `ProcessInstrumentationCallback` Delegation:** Passively observes `NtSetInformationProcess(NtCurrentProcess(), 0x28, ...)` (both 16-byte `PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION` and 8-byte compact pointer forms) using fault-safe memory reads. Whenever a non-NULL callback is registered, all hot-path syscalls delegate cleanly to Wine so the vendor’s instrumentation callback executes on every syscall return; clearing the callback resumes fast-path execution automatically.
+- **Bare-Metal `SYSRETQ` & Fault-Probe Fidelity:**
+  - `RCX = return_RIP`, `R11 = saved_RFLAGS`, full `XMM0–15` / `YMM0–15` / `ZMM0–31` / `MXCSR` / `DF` preservation.
+  - Fault-safe `__ex_table` reads/writes return `STATUS_ACCESS_VIOLATION` (`0xC0000005`) on `NULL`, unmapped, `PROT_NONE`, read-only, page-straddling, or kernel-range pointers without crashing or triggering the caller’s `SIGSEGV` handler—even if the caller registered `SIGSEGV` with `SA_RESETHAND`.
+  - Execute-only (`PROT_EXEC`) syscall stubs are inspected fault-safely via `sud_safe_read_u16`.
+  - Single-step `TF` (`0x100`), non-64-bit `CS` (WoW64), and Intel CET User Shadow Stack (`ARCH_SHSTK_SHSTK`) fall back cleanly.
+
+---
+
+## 4. Integrating Host Readiness & Attestation
+
+### A. Pre-Flight Host Posture Check (`sud-attest-check`)
+Game launchers or Linux anti-cheat runtimes can invoke `sud-attest-check --json` (or embed header-only [`include/sud_posture.h`](../include/sud_posture.h) directly under MIT) to diagnose all 8 Linux gaming integrity prerequisites and surface distro-specific remediation (`grubby`, `rpm-ostree kargs`, `update-grub`, `sdboot-manage`):
+
+1. UEFI Secure Boot + enrolled `db` keys (`SUD_POSTURE_SECURE_BOOT`)
+2. TPM 2.0 (`/dev/tpmrm0`) + TCG binary event log (`SUD_POSTURE_TPM2`)
+3. Kernel Lockdown in `integrity` or `confidentiality` (`SUD_POSTURE_LOCKDOWN`)
+4. Active LSM list containing `bpf` and `lockdown` (`SUD_POSTURE_LSM_BPF`)
+5. Kernel module signature enforcement (`SUD_POSTURE_SIG_ENFORCE`)
+6. `kexec` disabled (`SUD_POSTURE_NO_KEXEC`)
+7. IOMMU active with `iommu.passthrough=0` (`SUD_POSTURE_IOMMU_STRICT`)
+8. Stage 2 SUD trampoline availability (`SUD_POSTURE_SUD_STAGE2`)
+
+### B. Out-of-Process Attestation IPC (`include/sud_attest_ipc.h`)
+- Fixed-size ABI (`sizeof(struct sud_attest_req) == 48`, `sizeof(struct sud_attest_resp) == 64`, verified via `_Static_assert`).
+- Client-side handshake in `libsud_fastret.so` (`SUD_FASTRET_ATTEST=1`):
+  - Generates a 32-byte nonce via direct `SYS_getrandom` (zero SIMD, zero extra shared-library dependencies).
+  - Authenticates the daemon via `SO_PEERCRED`: requires `uid == 0` on the default system socket `/run/sud-attestd/attest.sock` (or `uid == 0 || uid == geteuid()` when overridden via `SUD_ATTEST_SOCK` for non-root CI/development).
+- Daemon-side enforcement in `sud-attestd`:
+  - Authenticates the caller via `SO_PEERCRED`, registers the peer TGID in `eac-ebpf`’s `ProtectedTgids` map, protects all BPF maps via `ProtectedMapIds`, monitors process exit via `pidfd`, and detaches/unloads all eBPF links immediately when the last protected process exits.
+
+---
+
+## 5. Checklist for Production Anti-Cheat Adoption
+
+`open-gaming-integrity` is a working reference stack. Before shipping to live competitive multiplayer, a vendor or distro integration should complete four production-hardening steps:
+
+1. **Hardware-Signed Remote `TPM2_Quote`:** Replace local `Esys_PCR_Read` digesting in `daemon/attestd.c` with `Esys_Quote` signed by a TPM Attestation Key (AK) over PCRs `0/2/4/7` + server-issued nonce, returning `TPMS_ATTEST`, `TPMT_SIGNATURE`, AK/EK certificates, and the TCG binary event log to the vendor’s remote verifier.
+2. **Streaming Event Subscription & `DenyTags` Enforcement:** Extend `sud-attestd` IPC to stream `DenialRecord`, `MappedFileRecord`, and `ExecRecord` (plus drop counters) to the vendor’s unprivileged Linux runtime and allow FD-based `DenyTags` inode locking (`-ETXTBSY` write protection on verified game/Proton binaries).
+3. **Socket Access Control & Multi-PID Process Trees:** Replace development `SocketMode=0666` with group/Polkit authorization + per-UID slot quotas, adopt `SO_PEERPIDFD` + CSPRNG cookies, and support multi-PID session registration across `wineserver`, `wine-preloader`, and game child processes.
+4. **Vendor/Distro-Signed Packaging (No Local `LD_PRELOAD`/`patchelf`):** Ship runtime libraries inside signed Steam Runtime / Proton / distro packages verified with `fs-verity` or IMA and audited via `eac-ebpf`’s `MappedFileEvents`.

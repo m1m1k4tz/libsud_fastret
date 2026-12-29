@@ -42,11 +42,11 @@ Designed as a standalone evaluation runtime (usable via `DT_NEEDED` or `LD_PRELO
 - **Signal & Dispatch Interposition ([`src/sud_fastret.c`](src/sud_fastret.c)):** Captures Wine's per-thread SUD selector pointer into an `initial-exec` TLS slot (zero `__tls_get_addr@plt` in hot paths) for both `PR_SYS_DISPATCH_EXCLUSIVE_ON` (`1`) and `PR_SYS_DISPATCH_INCLUSIVE_ON` (`2`) via `prctl()` and `syscall(SYS_prctl, ...)`. Exports `sigaction` and glibc's strong alias `__sigaction` behind a spinlock-guarded `sigaction_impl` with transparent `oldact` queries, `SIG_DFL`/`SIG_IGN` passthrough, and caller `sa_mask` restoration on fallback.
 - **Dynamic PE64 `ntdll.dll` SSN Auto-Discovery ([`src/pe_ssn.c`](src/pe_ssn.c), [`src/pe_ssn.h`](src/pe_ssn.h)):** Lock-free, async-signal-safe lazy scanner parses Wine's mapped 64-bit `ntdll.dll` `IMAGE_EXPORT_DIRECTORY` from `/proc/self/maps` to resolve live syscall numbers (`mov r10, rcx; mov eax, <imm32>`) strictly for the four pure timing/scheduling exports below, falling back to Win10/11 defaults in standalone Linux test harnesses.
 - **Fault-Safe Hot-Path Dispatch (Pure Timing & Scheduling Only):** Safely validates user pointers (`safe_read_u64` / `safe_write_u64`) via `__ex_table`-style `SIGSEGV` fixups returning `0xC0000005` (`STATUS_ACCESS_VIOLATION`) on `NULL`, unmapped, `PROT_NONE`, or read-only buffers without crashing. Accelerates only pure timing/scheduling syscalls:
-  - `NtQueryPerformanceCounter` (default `0x0031`) via vDSO `CLOCK_MONOTONIC` (10 MHz / 100 ns ticks).
+  - `NtQueryPerformanceCounter` (default `0x0031`) via vDSO `CLOCK_MONOTONIC_RAW` (fallback `CLOCK_MONOTONIC`, 10 MHz / 100 ns ticks) matching Wine's `monotonic_counter()` with zero NTP skew.
   - `NtDelayExecution` (default `0x0034`) for non-alertable bounded relative delays (with `EINTR` retry; falls back on alertable, absolute, or `INT64_MIN` / unbounded intervals).
   - `NtYieldExecution` (default `0x0046`) via `sched_yield()`.
-  - `NtQuerySystemTime` (default `0x005a`) computing Windows FILETIME (100 ns ticks since 1601-01-01) via vDSO `CLOCK_REALTIME`.
-  - **Strict Observability Delegation:** All security-, process-, and debugger-inspection syscalls (explicitly including `NtQueryInformationProcess` / `ProcessDebugPort` / `ProcessDebugObjectHandle` / `ProcessDebugFlags`), along with non-SUD `SIGSYS`, `rsp & 0xFFF < 16` guard-page boundaries, single-step `TF` (`0x100`), non-64-bit `CS` (WoW64), and Intel CET Shadow Stack threads, delegate untouched to Wine's original `sigsys_handler`.
+  - `NtQuerySystemTime` (default `0x005a`) computing Windows FILETIME (100 ns ticks since 1601-01-01, half-up rounded like Wine) via vDSO `CLOCK_REALTIME`.
+  - **Strict Observability & Instrumentation Delegation:** All security-, process-, and debugger-inspection syscalls (explicitly including `NtQueryInformationProcess`), non-SUD `SIGSYS`, `rsp & 0xFFF < 16` guard-page boundaries, single-step `TF` (`0x100`), non-64-bit `CS` (WoW64), and Intel CET Shadow Stack threads delegate untouched to Wine's original `sigsys_handler`. Additionally, `libsud_fastret.so` passively observes `NtSetInformationProcess(NtCurrentProcess(), 0x28, ...)` (`ProcessInstrumentationCallback`) and automatically delegates all traps to Wine whenever an instrumentation callback is installed.
 - **Zero-Copy `mcontext_t` + `xrstor64` + Exact AMD64 `SYSRETQ` ABI Fidelity ([`src/trampoline_x86_64.S`](src/trampoline_x86_64.S)):**
   - Compiled with `-mgeneral-regs-only` (`0` `%xmm/%ymm/%zmm` instructions across the shared library), Full RELRO (`-Wl,-z,relro,-z,now`), NX stack, and `0` TEXTREL.
   - **Stage 1 (`SIGSYS` fast-return):** Restores full FPU/AVX/AVX-512 state via `xrstor64` (`fxrstor64` fallback) directly from `mcontext_t.fpregs`, loads GPRs directly from `mcontext_t.gregs[]`, flips `*selector = SYSCALL_DISPATCH_FILTER_BLOCK`, sets `RCX = return_RIP` and `R11 = saved_RFLAGS` to match hardware `SYSRETQ` ABI semantics exactly, and `ret`s without invoking `rt_sigreturn`.
@@ -55,7 +55,7 @@ Designed as a standalone evaluation runtime (usable via `DT_NEEDED` or `LD_PRELO
 ### 3. `EpicGames/eac-ebpf` Integration, `sud-attestd`, `sud-attest-check` & `DT_NEEDED`
 
 - **Verbatim Upstream Submodule (`third_party/eac-ebpf/`, pinned to `v0.1.0` / `4cceae9`):** Built directly via Epic's `Kernel/Makefile` against kernel BTF (`make bpf`), preserving Epic's `GPL-2.0-only` license for `Kernel/*.bpf.c` and the `MIT` option for `Kernel/ProcessProtectionEvents.h`.
-- **Open-Source `systemd` Reference Daemon ([`daemon/attestd.c`](daemon/attestd.c), [`daemon/sud-attestd.service`](daemon/sud-attestd.service), [`daemon/sud-attestd.socket`](daemon/sud-attestd.socket)):** Socket-activated on `/run/sud-attestd/attest.sock`, authenticates peers via `SO_PEERCRED`, attaches Epic's `ProcessProtection` BPF LSM programs, populates `ProtectedTgids` and `ProtectedMapIds`, drains `ProcessProtectionEvents.h` ring buffers (`DenialEvents`, `MappedFileEvents`, `ExecEvents`), reads TPM 2.0 PCRs + TCG binary event log (with graceful fallback in non-TPM VMs), and detaches/unloads all eBPF links immediately via `pidfd` on target exit.
+- **Open-Source `systemd` Reference Daemon ([`daemon/attestd.c`](daemon/attestd.c), [`daemon/sud-attestd.service`](daemon/sud-attestd.service), [`daemon/sud-attestd.socket`](daemon/sud-attestd.socket)):** Socket-activated on `/run/sud-attestd/attest.sock`, authenticates peers via `SO_PEERCRED` (and `libsud_fastret.so` authenticates the daemon's UID via `SO_PEERCRED` with a `SYS_getrandom` CSPRNG nonce), attaches Epic's `ProcessProtection` BPF LSM programs, populates `ProtectedTgids` and `ProtectedMapIds`, drains `ProcessProtectionEvents.h` ring buffers (`DenialEvents`, `MappedFileEvents`, `ExecEvents`), reads TPM 2.0 PCRs + TCG binary event log (with graceful fallback in non-TPM VMs), and detaches/unloads all eBPF links immediately via `pidfd` on target exit.
 - **Cross-Distro Host Posture CLI ([`tools/sud-attest-check.c`](tools/sud-attest-check.c), [`include/sud_posture.h`](include/sud_posture.h)):** Evaluates all 8 Linux gaming host integrity requirements (`--json`, `--strict`, and human output) with distro-aware remediation (`grubby` on Fedora Workstation, `rpm-ostree kargs` on Fedora Atomic/Bazzite, `update-grub` on Ubuntu/Debian, `sdboot-manage` on CachyOS/Arch):
   1. UEFI Secure Boot enabled (`/sys/firmware/efi/efivars/SecureBoot-*`) + enrolled CA keys (`db-*`).
   2. TPM 2.0 device (`/dev/tpmrm0`, major version `2`) + TCG binary event log.
@@ -71,12 +71,12 @@ Designed as a standalone evaluation runtime (usable via `DT_NEEDED` or `LD_PRELO
 
 ## Path to Cross-Vendor Production Adoption
 
-This repository is an **end-to-end working prototype and interoperability reference**. Reaching full production sign-off from Linux kernel maintainers, Valve/Collabora, distros, and anti-cheat vendors requires four explicit upstream steps:
+This repository is an **end-to-end working prototype and interoperability reference** (see [`docs/VENDOR_INTEGRATION.md`](docs/VENDOR_INTEGRATION.md) and [`SECURITY.md`](SECURITY.md) for the full vendor integration guide, licensing matrix, and threat model). Reaching full production sign-off from Linux kernel maintainers, Valve/Collabora, distros, and anti-cheat vendors requires four explicit upstream steps:
 
 1. **Upstream LKML Consumer for `PR_SYS_DISPATCH_TRAMPOLINE_ON`:** Mainline Linux requires an acknowledged upstream userspace consumer before merging permanent `prctl` UAPI. The kernel RFC v5 series is intentionally kept **100% anti-cheat-agnostic** so Wine/Proton maintainers (Valve/Collabora) or other SUD consumers can adopt the ~50-line trampoline glue directly in upstream `ntdll` once reviewed.
 2. **Hardware-Rooted Remote `TPM2_Quote` Verification:** `daemon/attestd.c` currently demonstrates `Esys_PCR_Read` + TCG event-log hashing as a local prototype. Production anti-cheat attestation requires hardware-signed `TPM2_Quote` (backed by a TPM Endorsement Key / Attestation Key certificate chain) verified against a server-issued nonce by the vendor's remote backend.
 3. **Vendor/Distro-Signed Native Runtime Packaging:** Anti-cheat threat models do not allow end-user binary patching (`LD_PRELOAD` or local `patchelf`) in production. The `DT_NEEDED` + SHA-256 manifest workflow here serves as a test harness for eventual distribution through signed Steam Runtime / Proton builds and `fs-verity`/IMA-measured executables audited via `eac-ebpf`'s `MappedFileEvents`.
-4. **Full Anti-Cheat & Instrumentation Observability:** `libsud_fastret.so` strictly limits acceleration to pure timing/scheduling syscalls (`NtQueryPerformanceCounter`, `NtQuerySystemTime`, `NtDelayExecution`, `NtYieldExecution`) and delegates all `NtQueryInformationProcess` / debugger queries untouched to Wine/kernel truth. Upstream `ntdll` integration of Stage 2 must additionally preserve Windows `ProcessInstrumentationCallback` dispatch when configured by a title or anti-cheat.
+4. **Full Anti-Cheat & Instrumentation Observability:** `libsud_fastret.so` strictly limits acceleration to pure timing/scheduling syscalls (`NtQueryPerformanceCounter`, `NtQuerySystemTime`, `NtDelayExecution`, `NtYieldExecution`), matches Wine's `CLOCK_MONOTONIC_RAW` clock source, delegates all `NtQueryInformationProcess` / debugger queries untouched to Wine/kernel truth, and automatically delegates all traps whenever `ProcessInstrumentationCallback` (`0x28`) is active.
 
 ---
 
@@ -89,7 +89,7 @@ make daemon         # Build open-source systemd attestation & eBPF loader daemon
 make tools          # Build cross-distro pre-flight CLI (build/sud-attest-check)
 make manifest       # Generate SHA-256 DT_NEEDED runtime manifest (build/libsud_fastret.manifest)
 make test           # Run 13-suite correctness tests (baseline + LD_PRELOAD fast-return)
-make test-security  # Run 11-suite userspace + 28-test kernel security audits
+make test-security  # Run 13-suite userspace + 28-test kernel security audits
 make test-attest    # Run host attestation, DT_NEEDED (zero LD_PRELOAD), manifest, and IPC tests
 make verify         # Full 7-stage host E2E verification (ELF/disasm/RELRO/SIMD audit, strace rt_sigreturn == 0, security)
 make verify-kernel  # Patch checkpatch --strict, x86-64 + ARCH=i386 W=1 builds, live QEMU boot (sud_test + security + eac-ebpf + DT_NEEDED + Stage 2)
@@ -143,3 +143,12 @@ Or check your Linux host's readiness for BPF LSM + Lockdown + TPM 2.0 integrity 
 ./build/sud-attest-check
 ./build/sud-attest-check --json
 ```
+
+---
+
+## Licensing & Security
+
+- **Userspace runtime, daemon, CLI, IPC headers, tests, and tooling (`src/`, `include/`, `daemon/`, `tools/`, `scripts/`, `tests/`):** Licensed under the **MIT License** ([`LICENSE`](LICENSE)).
+- **Linux kernel RFC patch series (`kernel/`):** `GPL-2.0-only` (UAPI headers `GPL-2.0 WITH Linux-syscall-note`).
+- **Upstream `EpicGames/eac-ebpf` submodule (`third_party/eac-ebpf/`):** `GPL-2.0-only` for `Kernel/*.bpf.c`; dual-licensed `GPL-2.0-only OR MIT` for `Kernel/ProcessProtectionEvents.h`.
+- **Threat Model & Disclosure:** See [`SECURITY.md`](SECURITY.md) and [`docs/VENDOR_INTEGRATION.md`](docs/VENDOR_INTEGRATION.md).

@@ -11,12 +11,15 @@
 #define DEFAULT_SSN_NtDelayExecution          0x0034U
 #define DEFAULT_SSN_NtYieldExecution          0x0046U
 #define DEFAULT_SSN_NtQuerySystemTime         0x005aU
+/* Observed passively ONLY to detect ProcessInstrumentationCallback (class 0x28); never fast-pathed */
+#define DEFAULT_SSN_NtSetInformationProcess   0x001cU
 
 struct sud_ssn_table {
     uint32_t nt_query_performance_counter;
     uint32_t nt_delay_execution;
     uint32_t nt_yield_execution;
     uint32_t nt_query_system_time;
+    uint32_t nt_set_information_process;
     bool     discovered_from_pe;
 };
 

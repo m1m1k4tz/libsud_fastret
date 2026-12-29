@@ -24,6 +24,7 @@
 #include <sys/syscall.h>
 #include <sys/ucontext.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef PR_SET_SYSCALL_USER_DISPATCH
@@ -51,6 +52,7 @@
 #define NTSTATUS_WINE_FALLBACK_MARKER	0xC0000002ULL
 
 #define SSN_NtQueryInformationProcess	0x0019ULL
+#define SSN_NtSetInformationProcess	0x001cULL
 #define SSN_NtQueryPerformanceCounter	0x0031ULL
 #define SSN_NtDelayExecution		0x0034ULL
 #define SSN_NtYieldExecution		0x0046ULL
@@ -832,6 +834,165 @@ static void test_multithreaded_fault_and_sigaction_stress(void)
 		FAIL(name, "multithreaded security stress failed");
 }
 
+/* 12. CLOCK_MONOTONIC_RAW QPC parity with Wine monotonic_counter() */
+static void test_clock_monotonic_raw_qpc_parity(void)
+{
+	const char *name = "test_clock_monotonic_raw_qpc_parity";
+#ifndef CLOCK_MONOTONIC_RAW
+	SKIP(name, "CLOCK_MONOTONIC_RAW not defined");
+	return;
+#else
+	struct timespec ts_before, ts_after;
+	uint64_t qpc = 0, freq = 0;
+
+	install_mock_wine_sigsys(false);
+	if (enable_sud() != 0) {
+		FAIL(name, "enable_sud failed");
+		return;
+	}
+
+	if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts_before) != 0) {
+		disable_sud();
+		SKIP(name, "CLOCK_MONOTONIC_RAW unavailable on host kernel");
+		return;
+	}
+
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	uint64_t ret = win64_syscall5(SSN_NtQueryPerformanceCounter,
+				      (uintptr_t)&qpc, (uintptr_t)&freq, 0, 0, 0);
+	tls_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+
+	clock_gettime(CLOCK_MONOTONIC_RAW, &ts_after);
+	disable_sud();
+
+	uint64_t raw_before = (uint64_t)ts_before.tv_sec * 10000000ULL +
+			      (uint64_t)(ts_before.tv_nsec / 100);
+	uint64_t raw_after  = (uint64_t)ts_after.tv_sec * 10000000ULL +
+			      (uint64_t)(ts_after.tv_nsec / 100);
+
+	if (ret == NTSTATUS_SUCCESS && freq == 10000000ULL &&
+	    qpc >= raw_before && qpc <= raw_after) {
+		PASS(name, " (QPC=%lu tightly bounded by CLOCK_MONOTONIC_RAW [%lu..%lu], 0 NTP skew)",
+		     (unsigned long)qpc, (unsigned long)raw_before, (unsigned long)raw_after);
+	} else {
+		FAIL(name, "ret=0x%lx freq=%lu qpc=%lu raw=[%lu..%lu]",
+		     (unsigned long)ret, (unsigned long)freq, (unsigned long)qpc,
+		     (unsigned long)raw_before, (unsigned long)raw_after);
+	}
+#endif
+}
+
+/* 13. Clean-room ProcessInstrumentationCallback (class 0x28) auto-delegation */
+static void test_process_instrumentation_callback_delegation(void)
+{
+	const char *name = "test_process_instrumentation_callback_delegation";
+	struct {
+		uint32_t version;
+		uint32_t reserved;
+		uint64_t callback;
+	} instr_set = { 0, 0, 0x0000000140001000ULL }, instr_clr = { 0, 0, 0 };
+	uint64_t compact_set = 0x0000000140002000ULL;
+	uint64_t compact_clr = 0;
+	uint64_t qpc = 0, freq = 0;
+	bool ok = true;
+
+	install_mock_wine_sigsys(false);
+	if (enable_sud() != 0) {
+		FAIL(name, "enable_sud failed");
+		return;
+	}
+
+	/* Baseline: QPC fast-paths normally */
+	tls_fb_hits = 0;
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	uint64_t r0 = win64_syscall5(SSN_NtQueryPerformanceCounter,
+				     (uintptr_t)&qpc, (uintptr_t)&freq, 0, 0, 0);
+	tls_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	if (r0 != NTSTATUS_SUCCESS || tls_fb_hits != 0) {
+		FAIL(name, "baseline QPC did not fast-path (ret=0x%lx fb=%lu)",
+		     (unsigned long)r0, (unsigned long)tls_fb_hits);
+		ok = false;
+	}
+
+	/* Invalid probes (foreign handle, wrong class, short len, unmapped ptr) must NOT toggle state */
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	uint64_t p1 = win64_syscall5(SSN_NtSetInformationProcess, 0x1234ULL, 0x28ULL,
+				     (uintptr_t)&instr_set, sizeof(instr_set), 0);
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	uint64_t p2 = win64_syscall5(SSN_NtSetInformationProcess, ~0ULL, 0x10ULL,
+				     (uintptr_t)&instr_set, sizeof(instr_set), 0);
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	uint64_t p3 = win64_syscall5(SSN_NtSetInformationProcess, ~0ULL, 0x28ULL,
+				     (uintptr_t)&instr_set, 4ULL, 0);
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	uint64_t p4 = win64_syscall5(SSN_NtSetInformationProcess, ~0ULL, 0x28ULL,
+				     0xdeadbeefULL, sizeof(instr_set), 0);
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	uint64_t r_still_fast = win64_syscall5(SSN_NtQueryPerformanceCounter,
+					       (uintptr_t)&qpc, (uintptr_t)&freq, 0, 0, 0);
+	tls_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	if (p1 != NTSTATUS_WINE_FALLBACK_MARKER || p2 != NTSTATUS_WINE_FALLBACK_MARKER ||
+	    p3 != NTSTATUS_WINE_FALLBACK_MARKER || p4 != NTSTATUS_WINE_FALLBACK_MARKER ||
+	    r_still_fast != NTSTATUS_SUCCESS) {
+		FAIL(name, "invalid NtSetInformationProcess probes corrupted state (r=%lx)",
+		     (unsigned long)r_still_fast);
+		ok = false;
+	}
+
+	/* Set 16-byte PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION -> QPC MUST delegate to Wine */
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	uint64_t s_set = win64_syscall5(SSN_NtSetInformationProcess, ~0ULL, 0x28ULL,
+					(uintptr_t)&instr_set, sizeof(instr_set), 0);
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	uint64_t r_delegated = win64_syscall5(SSN_NtQueryPerformanceCounter,
+					      (uintptr_t)&qpc, (uintptr_t)&freq, 0, 0, 0);
+	tls_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	if (s_set != NTSTATUS_WINE_FALLBACK_MARKER || r_delegated != NTSTATUS_WINE_FALLBACK_MARKER) {
+		FAIL(name, "16-byte instrumentation callback did not delegate QPC (s=0x%lx qpc=0x%lx)",
+		     (unsigned long)s_set, (unsigned long)r_delegated);
+		ok = false;
+	}
+
+	/* Clear 16-byte callback -> QPC MUST cleanly resume fast-path */
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	uint64_t s_clr = win64_syscall5(SSN_NtSetInformationProcess, ~0ULL, 0x28ULL,
+					(uintptr_t)&instr_clr, sizeof(instr_clr), 0);
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	uint64_t r_resumed = win64_syscall5(SSN_NtQueryPerformanceCounter,
+					    (uintptr_t)&qpc, (uintptr_t)&freq, 0, 0, 0);
+	tls_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	if (s_clr != NTSTATUS_WINE_FALLBACK_MARKER || r_resumed != NTSTATUS_SUCCESS) {
+		FAIL(name, "clearing 16-byte callback did not resume fast-path (s=0x%lx qpc=0x%lx)",
+		     (unsigned long)s_clr, (unsigned long)r_resumed);
+		ok = false;
+	}
+
+	/* Compact 8-byte PVOID form set & clear */
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	(void)win64_syscall5(SSN_NtSetInformationProcess, ~0ULL, 0x28ULL,
+			     (uintptr_t)&compact_set, sizeof(compact_set), 0);
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	uint64_t r_cdeleg = win64_syscall5(SSN_NtQueryPerformanceCounter,
+					   (uintptr_t)&qpc, (uintptr_t)&freq, 0, 0, 0);
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	(void)win64_syscall5(SSN_NtSetInformationProcess, ~0ULL, 0x28ULL,
+			     (uintptr_t)&compact_clr, sizeof(compact_clr), 0);
+	tls_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+	uint64_t r_cresume = win64_syscall5(SSN_NtQueryPerformanceCounter,
+					    (uintptr_t)&qpc, (uintptr_t)&freq, 0, 0, 0);
+	disable_sud();
+
+	if (r_cdeleg != NTSTATUS_WINE_FALLBACK_MARKER || r_cresume != NTSTATUS_SUCCESS) {
+		FAIL(name, "8-byte compact callback toggle failed (deleg=0x%lx resume=0x%lx)",
+		     (unsigned long)r_cdeleg, (unsigned long)r_cresume);
+		ok = false;
+	}
+
+	if (ok) {
+		PASS(name, " (16B & 8B ProcessInstrumentationCallback set/clear + bad-probe isolation verified)");
+	}
+}
+
 int main(void)
 {
 	bool preloaded = (dlsym(RTLD_DEFAULT, "sud_fastret_load_pe_ssn") != NULL);
@@ -856,6 +1017,8 @@ int main(void)
 	test_sigmask_isolation_fast_and_fallback();
 	test_sigaction_interposition_transparency();
 	test_multithreaded_fault_and_sigaction_stress();
+	test_clock_monotonic_raw_qpc_parity();
+	test_process_instrumentation_callback_delegation();
 
 	printf("\nUserspace Security Summary: pass=%d skip=%d fail=%d\n",
 	       g_pass, g_skip, g_fail);

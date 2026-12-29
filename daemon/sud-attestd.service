@@ -1,6 +1,6 @@
 [Unit]
-Description=libsud_fastret Open-Source eBPF Process Protection & Attestation Daemon
-Documentation=https://github.com/m1m1k4tz/libsud_fastret
+Description=open-gaming-integrity Open-Source eBPF Process Protection & Attestation Daemon
+Documentation=https://github.com/m1m1k4tz/open-gaming-integrity
 Requires=sud-attestd.socket
 After=sud-attestd.socket local-fs.target
 

@@ -132,6 +132,7 @@ static uint64_t g_fallback_hits = 0;
 static bool g_enable_stats = false;
 static bool g_enable_fastret = true;
 static bool g_try_stage2 = false;
+static volatile bool g_instrumentation_active = false;
 static uint16_t g_user_cs64 = 0x33; /* Captured dynamically in constructor */
 static uint64_t g_xcr0_mask = 0;    /* Detected OSXSAVE XCR0 mask (x87/SSE/AVX/AVX-512) */
 
@@ -171,6 +172,50 @@ static inline bool safe_write_u64(void *ptr, uint64_t val)
 }
 
 /*
+ * Clean-room passive observer for Windows ProcessInstrumentationCallback (class 0x28):
+ *   NTSTATUS NtSetInformationProcess(HANDLE ProcessHandle [r10],
+ *                                    PROCESSINFOCLASS Class [rdx],
+ *                                    PVOID Info [r8],
+ *                                    ULONG InfoLength [r9])
+ * Always delegates NtSetInformationProcess untouched to Wine; when a title or
+ * anti-cheat installs a non-NULL instrumentation callback on NtCurrentProcess()
+ * (-1), sets g_instrumentation_active so all hot-path syscalls delegate cleanly
+ * to Wine and preserve callback delivery on every syscall return.
+ */
+static inline void observe_instrumentation_callback(uint64_t nr,
+                                                    uint64_t arg1_r10,
+                                                    uint64_t arg2_rdx,
+                                                    uint64_t arg3_r8,
+                                                    uint64_t arg4_r9)
+{
+    if (__builtin_expect(nr != g_ssn_table.nt_set_information_process, 1)) {
+        return;
+    }
+    /* NtCurrentProcess() == (HANDLE)-1, ProcessInstrumentationCallback == 0x28 */
+    if (arg1_r10 != ~0ULL || (uint32_t)arg2_rdx != 0x28U) {
+        return;
+    }
+    uint32_t info_len = (uint32_t)arg4_r9;
+    const uint8_t *info_ptr = (const uint8_t *)(uintptr_t)arg3_r8;
+    uint64_t cb_ptr = 0;
+
+    /*
+     * PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION on Win64:
+     *   { ULONG Version (+0); ULONG Reserved (+4); PVOID Callback (+8); } (16 bytes)
+     * Compact form: raw PVOID Callback (+0) when 8 <= info_len < 16.
+     */
+    if (info_len >= 16U) {
+        if (safe_read_u64(info_ptr + 8, &cb_ptr)) {
+            __atomic_store_n(&g_instrumentation_active, (cb_ptr != 0), __ATOMIC_RELEASE);
+        }
+    } else if (info_len >= 8U) {
+        if (safe_read_u64(info_ptr, &cb_ptr)) {
+            __atomic_store_n(&g_instrumentation_active, (cb_ptr != 0), __ATOMIC_RELEASE);
+        }
+    }
+}
+
+/*
  * Direct User-Space Fast-Path Evaluator (pure timing/scheduling syscalls only).
  * All security-, process-, and debugger-observability syscalls (including
  * NtQueryInformationProcess) always delegate cleanly to Wine/kernel truth.
@@ -190,7 +235,17 @@ static inline bool try_emulate_hot_nt_syscall(uint64_t nr,
             return true;
         }
         struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
+        /*
+         * Match Wine's monotonic_counter() (CLOCK_MONOTONIC_RAW preferred, fallback
+         * to CLOCK_MONOTONIC) so direct-syscall QPC never skews against GetTickCount64
+         * or RtlQueryPerformanceCounter under NTP slewing.
+         */
+#ifdef CLOCK_MONOTONIC_RAW
+        if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts) != 0)
+#endif
+        {
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+        }
         /* Wine/Windows QPC standard 10 MHz (100ns ticks) */
         uint64_t qpc = (uint64_t)ts.tv_sec * 10000000ULL + (uint64_t)(ts.tv_nsec / 100);
         if (!safe_write_u64(counter_out, qpc)) {
@@ -253,9 +308,9 @@ static inline bool try_emulate_hot_nt_syscall(uint64_t nr,
         void *time_out = (void *)arg1_r10;
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
-        /* Windows FILETIME: 100ns ticks since 1601-01-01 (11644473600s before 1970-01-01) */
+        /* Windows FILETIME: 100ns ticks since 1601-01-01, half-up rounded like Wine */
         uint64_t filetime = ((uint64_t)ts.tv_sec + 11644473600ULL) * 10000000ULL +
-                            (uint64_t)(ts.tv_nsec / 100);
+                            (uint64_t)((ts.tv_nsec + 50) / 100);
         if (!safe_write_u64(time_out, filetime)) {
             *out_status = NTSTATUS_ACCESS_VIOLATION;
             return true;
@@ -349,14 +404,22 @@ static void fast_sigsys_handler(int sig, siginfo_t *info, void *ucontext_void)
         __atomic_fetch_add(&g_syscall_hits[nr], 1, __ATOMIC_RELAXED);
     }
 
+    observe_instrumentation_callback(nr,
+                                     (uint64_t)gregs[REG_R10],
+                                     (uint64_t)gregs[REG_RDX],
+                                     (uint64_t)gregs[REG_R8],
+                                     (uint64_t)gregs[REG_R9]);
+
     /*
      * Fall back to Wine if:
      *  - fast-return is disabled (env or CET Shadow Stack active),
+     *  - a Windows ProcessInstrumentationCallback is active (must invoke callback),
      *  - 16 bytes below caller RSP could cross a guard page boundary,
      *  - TF (0x100 single-step) is set (popfq would trigger #DB inside trampoline),
      *  - caller CS is not 64-bit user mode (e.g. WoW64 32-bit compatibility CS).
      */
     if (__builtin_expect(!g_enable_fastret ||
+                         __atomic_load_n(&g_instrumentation_active, __ATOMIC_ACQUIRE) ||
                          ((rsp & 0xFFF) < 16) ||
                          (efl & 0x100ULL) ||
                          (cs != g_user_cs64), 0)) {
@@ -421,8 +484,6 @@ struct sud_dispatch_result sud_stage2_dispatch(uint64_t nr,
                                                uint64_t arg4_r9,
                                                uint64_t win_rsp)
 {
-    (void)arg3_r8;
-    (void)arg4_r9;
     (void)win_rsp;
 
     struct sud_dispatch_result res = { 0, 0 };
@@ -435,6 +496,8 @@ struct sud_dispatch_result sud_stage2_dispatch(uint64_t nr,
         __atomic_fetch_add(&g_syscall_hits[nr], 1, __ATOMIC_RELAXED);
     }
 
+    observe_instrumentation_callback(nr, arg1_r10, arg2_rdx, arg3_r8, arg4_r9);
+
     /*
      * Note: unlike Stage 1 (which can run on an SA_ONSTACK altstack),
      * __sud_kernel_trampoline has already pushed 64 bytes onto win_rsp
@@ -442,6 +505,7 @@ struct sud_dispatch_result sud_stage2_dispatch(uint64_t nr,
      * proven mapped and writable regardless of (win_rsp & 0xFFF).
      */
     if (__builtin_expect(!g_enable_fastret ||
+                         __atomic_load_n(&g_instrumentation_active, __ATOMIC_ACQUIRE) ||
                          !tls_trampoline.selector_ptr ||
                          (tls_trampoline.saved_rflags & 0x100ULL), 0)) {
         return res;
@@ -860,12 +924,50 @@ int sud_fastret_get_attest_state(uint32_t *posture_mask,
     return 1;
 }
 
+#ifndef SYS_getrandom
+#define SYS_getrandom 318
+#endif
+
+static void fill_attest_nonce(uint8_t nonce[32], uint32_t pid)
+{
+    /* Prefer kernel CSPRNG via direct SYS_getrandom (zero SIMD, zero extra links) */
+    if (real_syscall) {
+        size_t off = 0;
+        while (off < 32) {
+            long r = real_syscall(SYS_getrandom, nonce + off, 32 - off, 0UL, 0UL, 0UL, 0UL);
+            if (r > 0) {
+                off += (size_t)r;
+                continue;
+            }
+            if (r < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (off == 32) {
+            return;
+        }
+    }
+
+    /* Fallback on ancient kernels lacking SYS_getrandom */
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        uint64_t seed = ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec ^ ((uint64_t)pid << 17);
+        for (int i = 0; i < 4; i++) {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            uint64_t v = seed * 0x2545F4914F6CDD1DULL;
+            memcpy(&nonce[i * 8], &v, sizeof(v));
+        }
+    }
+}
+
 static void sud_attest_handshake(bool want_stage2)
 {
-    const char *sock_path = getenv("SUD_ATTEST_SOCK");
-    if (!sock_path || !sock_path[0]) {
-        sock_path = SUD_ATTEST_DEFAULT_SOCK;
-    }
+    const char *env_sock = getenv("SUD_ATTEST_SOCK");
+    bool using_default_sock = (!env_sock || !env_sock[0]);
+    const char *sock_path = using_default_sock ? SUD_ATTEST_DEFAULT_SOCK : env_sock;
 
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
@@ -890,6 +992,20 @@ static void sud_attest_handshake(bool want_stage2)
         return;
     }
 
+    /*
+     * Authenticate the daemon endpoint via SO_PEERCRED before trusting its reply:
+     *  - Default system socket (/run/sud-attestd/attest.sock): must be root (uid 0).
+     *  - Explicit SUD_ATTEST_SOCK override (dev/CI): allow root or same effective UID.
+     */
+    struct ucred peer;
+    socklen_t peer_len = sizeof(peer);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 ||
+        peer_len != sizeof(peer) ||
+        (using_default_sock ? (peer.uid != 0) : (peer.uid != 0 && peer.uid != geteuid()))) {
+        close(fd);
+        return;
+    }
+
     struct sud_attest_req req;
     memset(&req, 0, sizeof(req));
     req.magic   = SUD_ATTEST_IPC_MAGIC;
@@ -897,19 +1013,7 @@ static void sud_attest_handshake(bool want_stage2)
     req.op      = SUD_ATTEST_OP_REGISTER;
     req.flags   = SUD_ATTEST_FLAG_QUOTE | (want_stage2 ? SUD_ATTEST_FLAG_STAGE2 : 0U);
     req.pid     = (uint32_t)getpid();
-
-    /* Populate nonce from monotonic clock + pid without touching SIMD */
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-        uint64_t seed = ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec ^ ((uint64_t)req.pid << 17);
-        for (int i = 0; i < 4; i++) {
-            seed ^= seed >> 12;
-            seed ^= seed << 25;
-            seed ^= seed >> 27;
-            uint64_t v = seed * 0x2545F4914F6CDD1DULL;
-            memcpy(&req.nonce[i * 8], &v, sizeof(v));
-        }
-    }
+    fill_attest_nonce(req.nonce, req.pid);
 
     if (send(fd, &req, sizeof(req), MSG_NOSIGNAL) == (ssize_t)sizeof(req)) {
         struct sud_attest_resp resp;
@@ -1019,6 +1123,9 @@ static void sud_fastret_fini(void)
     if (g_attest_registered) {
         fprintf(stderr, "[libsud_fastret] Attestation Daemon            : active (ebpf=%u posture=0x%02x cookie=0x%016lx)\n",
                 g_attest_ebpf_active, g_attest_posture_mask, (unsigned long)g_attest_cookie);
+    }
+    if (__atomic_load_n(&g_instrumentation_active, __ATOMIC_ACQUIRE)) {
+        fprintf(stderr, "[libsud_fastret] ProcessInstrumentationCallback: active (delegating all traps to Wine)\n");
     }
     fprintf(stderr, "[libsud_fastret] Fast-Return Hits (0 sigreturn): %lu\n", (unsigned long)fp);
     if (s2 > 0) {
