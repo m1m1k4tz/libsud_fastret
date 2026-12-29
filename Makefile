@@ -1,5 +1,14 @@
 CC      ?= gcc
 CLANG   ?= clang
+USE_CCACHE ?= 1
+ifeq ($(USE_CCACHE),1)
+CCACHE  := $(shell command -v ccache 2>/dev/null)
+ifneq ($(CCACHE),)
+ifeq ($(findstring ccache,$(CC)),)
+CC      := $(CCACHE) $(CC)
+endif
+endif
+endif
 CFLAGS  := -O3 -march=native -mgeneral-regs-only -Wall -Wextra -Werror -fPIC -fno-stack-protector
 LDFLAGS := -shared -ldl -Wl,-z,relro,-z,now
 TEST_CFLAGS := -O2 -Wall -Wextra -Werror
@@ -11,6 +20,7 @@ BTF_VMLINUX ?= $(shell if [ -r /sys/kernel/btf/vmlinux ]; then echo /sys/kernel/
                        elif [ -r /tmp/kbuild-x86_64/vmlinux ]; then echo /tmp/kbuild-x86_64/vmlinux; fi)
 
 EAC_EBPF_DIR := third_party/eac-ebpf/Kernel
+EAC_EBPF_VMLINUX_H := $(EAC_EBPF_DIR)/vmlinux.h
 EAC_EBPF_OBJ := $(EAC_EBPF_DIR)/ProcessProtection.bpf.o
 EAC_EBPF_LSKEL := $(EAC_EBPF_DIR)/ProcessProtection.lskel.h
 EAC_EBPF_SKEL := build/ProcessProtection.skel.h
@@ -46,9 +56,17 @@ build:
 bpf: | build
 	@if [ -z "$(BPFTOOL)" ]; then echo "[ERROR] bpftool not found" >&2; exit 1; fi
 	@if [ -z "$(BTF_VMLINUX)" ]; then echo "[ERROR] No BTF vmlinux found (set BTF_VMLINUX=...)" >&2; exit 1; fi
-	$(BPFTOOL) btf dump file "$(BTF_VMLINUX)" format c > $(EAC_EBPF_DIR)/vmlinux.h
-	$(MAKE) -C $(EAC_EBPF_DIR) CLANG="$(CLANG)" BPFTOOL="$(BPFTOOL)" all
-	$(BPFTOOL) gen skeleton $(EAC_EBPF_OBJ) > $(EAC_EBPF_SKEL)
+	@if [ ! -s "$(EAC_EBPF_VMLINUX_H)" ] || [ "$(BTF_VMLINUX)" -nt "$(EAC_EBPF_VMLINUX_H)" ]; then \
+		$(BPFTOOL) btf dump file "$(BTF_VMLINUX)" format c > $(EAC_EBPF_VMLINUX_H); \
+	fi
+	@if [ ! -s "$(EAC_EBPF_OBJ)" ] || [ "$(EAC_EBPF_VMLINUX_H)" -nt "$(EAC_EBPF_OBJ)" ] || \
+	    [ "$(EAC_EBPF_DIR)/ProcessProtection.bpf.c" -nt "$(EAC_EBPF_OBJ)" ] || \
+	    [ "$(EAC_EBPF_DIR)/ProcessProtectionEvents.h" -nt "$(EAC_EBPF_OBJ)" ]; then \
+		$(MAKE) -C $(EAC_EBPF_DIR) CLANG="$(CLANG)" BPFTOOL="$(BPFTOOL)" all; \
+	fi
+	@if [ ! -s "$(EAC_EBPF_SKEL)" ] || [ "$(EAC_EBPF_OBJ)" -nt "$(EAC_EBPF_SKEL)" ]; then \
+		$(BPFTOOL) gen skeleton $(EAC_EBPF_OBJ) > $(EAC_EBPF_SKEL); \
+	fi
 
 tools: build build/sud-attest-check
 
@@ -57,7 +75,7 @@ build/sud-attest-check: tools/sud-attest-check.c include/sud_posture.h include/s
 
 daemon: build build/sud-attestd
 
-build/sud-attestd: daemon/attestd.c include/sud_attest_ipc.h include/sud_posture.h third_party/eac-ebpf/Kernel/ProcessProtectionEvents.h | build
+build/sud-attestd: daemon/attestd.c include/sud_attest_ipc.h include/sud_posture.h third_party/eac-ebpf/Kernel/ProcessProtectionEvents.h $(wildcard $(EAC_EBPF_SKEL)) | build
 	@if [ -f "$(EAC_EBPF_SKEL)" ]; then \
 		$(CC) $(DAEMON_CFLAGS) -DHAVE_EAC_EBPF daemon/attestd.c -o $@ -lbpf -lelf -lz $(DAEMON_LDFLAGS); \
 	else \

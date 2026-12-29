@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Repeatable end-to-end kernel + eac-ebpf verification script for RFC v4
+# Repeatable end-to-end kernel + eac-ebpf verification script for RFC v5
 # PR_SYS_DISPATCH_TRAMPOLINE_ON + EpicGames/eac-ebpf + sud-attestd + DT_NEEDED:
 #   1. Validates patches via checkpatch.pl --strict
 #   2. Compiles patched x86-64 bzImage (with BTF, BPF_LSM, LOCKDOWN_LSM) & x86-32 check
@@ -7,8 +7,9 @@
 #   4. Builds a self-contained initramfs with sud_test, libsud_fastret.so,
 #      DT_NEEDED-patched test_correctness_dt (zero LD_PRELOAD), sud-attestd,
 #      sud-attest-check, probe_tamper, bench_sud, and /init
-#   5. Boots the patched bzImage in qemu-system-x86_64 (with swtpm if present) and asserts:
-#      - All 12/12 upstream kselftest sud_test cases PASS with 0 SKIP / 0 FAIL
+#   5. Boots the patched bzImage in qemu-system-x86_64 and asserts:
+#      - All 13/13 upstream kselftest sud_test cases PASS with 0 SKIP / 0 FAIL
+#      - All 28 kernel security audit checks + Stage 1/2 userspace security audits PASS
 #      - EpicGames/eac-ebpf attaches via sud-attestd and blocks external ptrace & /proc/pid/mem
 #      - ProcessProtectionEvents.h emits DENIAL type=GAME events and unloads cleanly on exit
 #      - DT_NEEDED-loaded libsud_fastret.so runs Stage 1 + Stage 2 traps with zero LD_PRELOAD
@@ -23,6 +24,17 @@ BZIMAGE="${BZIMAGE:-$KBUILD_X64/arch/x86/boot/bzImage}"
 VMLINUX="${VMLINUX:-$KBUILD_X64/vmlinux}"
 SKIP_KERNEL_BUILD="${SKIP_KERNEL_BUILD:-0}"
 
+# Auto-detect ccache & lld to accelerate kernel + userspace iteration
+KBUILD_EXTRA=()
+HOST_CC="gcc"
+if command -v ccache >/dev/null 2>&1; then
+    HOST_CC="ccache gcc"
+    KBUILD_EXTRA+=(CC="ccache gcc" HOSTCC="ccache gcc")
+fi
+if command -v ld.lld >/dev/null 2>&1; then
+    KBUILD_EXTRA+=(LD="ld.lld")
+fi
+
 if [[ ! -d "$LINUX_SRC/.git" ]]; then
     echo "[ERROR] LINUX_SRC=$LINUX_SRC is not a git clone of Linux." >&2
     exit 1
@@ -36,7 +48,7 @@ if [[ -f "$LINUX_SRC/scripts/checkpatch.pl" ]]; then
     # Patch 2 adds new file arch/x86/entry/sud.c (covered by MAINTAINERS arch/x86/)
     perl "$LINUX_SRC/scripts/checkpatch.pl" --strict --no-tree --ignore FILE_PATH_CHANGES \
         "$REPO_ROOT"/kernel/0002-*.patch
-    echo "[PASS] All 3 RFC v4 patches passed checkpatch.pl --strict"
+    echo "[PASS] All 3 RFC v5 patches passed checkpatch.pl --strict"
 fi
 
 if [[ "$SKIP_KERNEL_BUILD" != "1" ]]; then
@@ -48,12 +60,17 @@ if [[ "$SKIP_KERNEL_BUILD" != "1" ]]; then
                                   "$REPO_ROOT"/kernel/0002-*.patch \
                                   "$REPO_ROOT"/kernel/0003-*.patch
         mkdir -p "$KBUILD_X64"
-        make -C "$LINUX_SRC" O="$KBUILD_X64" ARCH=x86_64 tinyconfig
-        cat > "$KBUILD_X64/sud.frag" <<'EOF'
+        make -C "$LINUX_SRC" O="$KBUILD_X64" ARCH=x86_64 "${KBUILD_EXTRA[@]}" tinyconfig
+        KERNEL_COMP="CONFIG_KERNEL_GZIP=y"
+        if command -v lz4 >/dev/null 2>&1; then
+            KERNEL_COMP="CONFIG_KERNEL_LZ4=y"
+        fi
+        cat > "$KBUILD_X64/sud.frag" <<EOF
 CONFIG_64BIT=y
 CONFIG_SMP=y
 CONFIG_EXPERT=y
 CONFIG_MULTIUSER=y
+$KERNEL_COMP
 CONFIG_PRINTK=y
 CONFIG_EARLY_PRINTK=y
 CONFIG_TTY=y
@@ -117,10 +134,10 @@ CONFIG_INOTIFY_USER=y
 EOF
         "$LINUX_SRC/scripts/kconfig/merge_config.sh" -m -O "$KBUILD_X64" \
             "$KBUILD_X64/.config" "$KBUILD_X64/sud.frag"
-        make -C "$LINUX_SRC" O="$KBUILD_X64" ARCH=x86_64 olddefconfig
-        make -C "$LINUX_SRC" -j"$(nproc)" O="$KBUILD_X64" ARCH=x86_64 W=1 \
+        make -C "$LINUX_SRC" O="$KBUILD_X64" ARCH=x86_64 "${KBUILD_EXTRA[@]}" olddefconfig
+        make -C "$LINUX_SRC" -j"$(nproc)" O="$KBUILD_X64" ARCH=x86_64 "${KBUILD_EXTRA[@]}" W=1 \
             kernel/entry/syscall_user_dispatch.o arch/x86/entry/sud.o
-        make -C "$LINUX_SRC" -j"$(nproc)" O="$KBUILD_X64" ARCH=x86_64 bzImage
+        make -C "$LINUX_SRC" -j"$(nproc)" O="$KBUILD_X64" ARCH=x86_64 "${KBUILD_EXTRA[@]}" bzImage
     else
         echo "[INFO] Reusing existing BTF+BPF_LSM patched bzImage at $BZIMAGE"
     fi
@@ -128,25 +145,29 @@ fi
 
 echo "=== [Kernel-E2E 3/6] x86-32 (ARCH=i386) compile check ==="
 mkdir -p "$KBUILD_I386"
-make -C "$LINUX_SRC" O="$KBUILD_I386" ARCH=i386 tinyconfig >/dev/null
-cat > "$KBUILD_I386/sud32.frag" <<'EOF'
+if ! grep -q "CONFIG_SYSCALL_USER_DISPATCH=y" "$KBUILD_I386/.config" 2>/dev/null; then
+    make -C "$LINUX_SRC" O="$KBUILD_I386" ARCH=i386 "${KBUILD_EXTRA[@]}" tinyconfig >/dev/null
+    cat > "$KBUILD_I386/sud32.frag" <<'EOF'
 CONFIG_EXPERT=y
 CONFIG_SYSCALL_USER_DISPATCH=y
 CONFIG_CHECKPOINT_RESTORE=y
 EOF
-"$LINUX_SRC/scripts/kconfig/merge_config.sh" -m -O "$KBUILD_I386" \
-    "$KBUILD_I386/.config" "$KBUILD_I386/sud32.frag" >/dev/null
-make -C "$LINUX_SRC" O="$KBUILD_I386" ARCH=i386 olddefconfig >/dev/null
-make -C "$LINUX_SRC" -j"$(nproc)" O="$KBUILD_I386" ARCH=i386 W=1 \
+    "$LINUX_SRC/scripts/kconfig/merge_config.sh" -m -O "$KBUILD_I386" \
+        "$KBUILD_I386/.config" "$KBUILD_I386/sud32.frag" >/dev/null
+    make -C "$LINUX_SRC" O="$KBUILD_I386" ARCH=i386 "${KBUILD_EXTRA[@]}" olddefconfig >/dev/null
+fi
+make -C "$LINUX_SRC" -j"$(nproc)" O="$KBUILD_I386" ARCH=i386 "${KBUILD_EXTRA[@]}" W=1 \
     kernel/entry/syscall_user_dispatch.o
 echo "[PASS] ARCH=i386 W=1 compile of kernel/entry/syscall_user_dispatch.o succeeded (0 warnings)"
 
 echo "=== [Kernel-E2E 4/6] Building EpicGames/eac-ebpf + sud-attestd + tools + zero-SIMD check ==="
-make -C "$REPO_ROOT" all tools >/dev/null
+make -C "$REPO_ROOT" -j"$(nproc)" all tools >/dev/null
 make -C "$REPO_ROOT" bpf BTF_VMLINUX="$VMLINUX"
-# Force rebuild of sud-attestd with HAVE_EAC_EBPF now that ProcessProtection.lskel.h exists
-rm -f "$REPO_ROOT/build/sud-attestd"
-make -C "$REPO_ROOT" daemon manifest >/dev/null
+# Ensure sud-attestd links libbpf when ProcessProtection.skel.h is present
+if [[ -f "$REPO_ROOT/build/sud-attestd" ]] && ! ldd "$REPO_ROOT/build/sud-attestd" 2>/dev/null | grep -q "libbpf"; then
+    rm -f "$REPO_ROOT/build/sud-attestd"
+fi
+make -C "$REPO_ROOT" -j"$(nproc)" daemon manifest >/dev/null
 
 SIMD_COUNT="$(objdump -d "$REPO_ROOT/libsud_fastret.so" | grep -cE '%[xyz]mm[0-9]+' || true)"
 if [[ "$SIMD_COUNT" -ne 0 ]]; then
@@ -162,13 +183,13 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK"/{bin,lib,lib64,lib/x86_64-linux-gnu,proc,sys,dev,tmp,run,run/sud-attestd}
 
 # Build static /init, tiny static /bin/true (for test_execve_reset), dynamic sud_test, and probe_tamper
-gcc -O2 -Wall -Wextra -Werror -static "$REPO_ROOT/tests/qemu_init.c" -o "$WORK/init"
+$HOST_CC -O2 -Wall -Wextra -Werror -static "$REPO_ROOT/tests/qemu_init.c" -o "$WORK/init"
 printf 'int main(void){return 0;}\n' | gcc -O2 -x c - -static -o "$WORK/bin/true"
-gcc -O2 -Wall -Wextra -Wno-unused-parameter -Werror \
+$HOST_CC -O2 -Wall -Wextra -Wno-unused-parameter -Werror \
     -I"$LINUX_SRC/tools/testing/selftests" \
     "$LINUX_SRC/tools/testing/selftests/syscall_user_dispatch/sud_test.c" \
     -o "$WORK/sud_test"
-gcc -O2 -Wall -Wextra -Werror "$REPO_ROOT/tests/probe_tamper.c" -o "$WORK/probe_tamper"
+$HOST_CC -O2 -Wall -Wextra -Werror "$REPO_ROOT/tests/probe_tamper.c" -o "$WORK/probe_tamper"
 
 cp "$REPO_ROOT/libsud_fastret.so"       "$WORK/libsud_fastret.so"
 cp "$REPO_ROOT/test_correctness"        "$WORK/test_correctness"
