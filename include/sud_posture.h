@@ -468,7 +468,7 @@ static inline void sud_collect_posture(struct sud_posture_report *rep)
             snprintf(c->detail, sizeof(c->detail),
                      "Stage 1 SIGSYS SUD supported (Stage 2 PR_SYS_DISPATCH_TRAMPOLINE_ON not present)");
             snprintf(c->remediation, sizeof(c->remediation),
-                     "libsud_fastret works in Stage 1 mode today; apply kernel/0001..0003 RFC v4 patches for Stage 2");
+                     "libsud_fastret works in Stage 1 mode today; apply kernel/0001..0003 RFC v5 patches for Stage 2");
         } else {
             c->level = SUD_CHECK_FAIL;
             snprintf(c->detail, sizeof(c->detail), "CONFIG_SYSCALL_USER_DISPATCH unavailable (errno=%d)", errno);
