@@ -1,0 +1,9 @@
+# Build artifacts
+libsud_fastret.so
+bench_sud
+test_correctness
+*.o
+
+# Local tooling / state
+.spannercg/
+spannercg.json

@@ -1,0 +1,34 @@
+CC      ?= gcc
+CFLAGS  := -O3 -march=native -mgeneral-regs-only -Wall -Wextra -Werror -fPIC -fno-stack-protector
+LDFLAGS := -shared -ldl
+TEST_CFLAGS := -O2 -Wall -Wextra -Werror
+
+all: libsud_fastret.so bench_sud test_correctness
+
+libsud_fastret.so: src/sud_fastret.c src/trampoline_x86_64.S
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
+bench_sud: tests/bench_sud.c
+	$(CC) -O3 -Wall -Wextra -Werror $< -o $@
+
+test_correctness: tests/test_correctness.c tests/probe_x86_64.S
+	$(CC) $(TEST_CFLAGS) $^ -o $@ -ldl -pthread
+
+test: libsud_fastret.so test_correctness
+	./test_correctness
+	LD_PRELOAD=./libsud_fastret.so ./test_correctness --expect-fastret
+
+verify: libsud_fastret.so test_correctness
+	bash tests/verify_e2e.sh
+
+bench: libsud_fastret.so bench_sud
+	@echo "=== 1. Baseline: Stock Wine-style SUD (SIGSYS + rt_sigreturn) ==="
+	./bench_sud 500000
+	@echo ""
+	@echo "=== 2. Fast-Return: LD_PRELOAD=./libsud_fastret.so (Zero rt_sigreturn) ==="
+	SUD_FASTRET_STATS=1 LD_PRELOAD=./libsud_fastret.so ./bench_sud 500000
+
+clean:
+	rm -f libsud_fastret.so bench_sud test_correctness
+
+.PHONY: all test verify bench clean
