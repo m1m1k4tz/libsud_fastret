@@ -9,7 +9,7 @@ libsud_fastret.so: src/sud_fastret.c src/pe_ssn.c src/trampoline_x86_64.S
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 bench_sud: tests/bench_sud.c
-	$(CC) -O3 -Wall -Wextra -Werror $< -o $@
+	$(CC) -O3 -Wall -Wextra -Werror $< -o $@ -ldl
 
 test_correctness: tests/test_correctness.c tests/probe_x86_64.S
 	$(CC) $(TEST_CFLAGS) $^ -o $@ -ldl -pthread
@@ -25,8 +25,11 @@ bench: libsud_fastret.so bench_sud
 	@echo "=== 1. Baseline: Stock Wine-style SUD (SIGSYS + rt_sigreturn) ==="
 	./bench_sud 500000
 	@echo ""
-	@echo "=== 2. Fast-Return: LD_PRELOAD=./libsud_fastret.so (Zero rt_sigreturn) ==="
+	@echo "=== 2. Stage 1 Fast-Return: LD_PRELOAD=./libsud_fastret.so (Zero rt_sigreturn) ==="
 	SUD_FASTRET_STATS=1 LD_PRELOAD=./libsud_fastret.so ./bench_sud 500000
+	@echo ""
+	@echo "=== 3. Stage 2 Trampoline: __wine_sud_kernel_trampoline (User-Space Floor, Zero SIGSYS/xsave) ==="
+	SUD_FASTRET_STATS=1 LD_PRELOAD=./libsud_fastret.so ./bench_sud --stage2 500000
 
 clean:
 	rm -f libsud_fastret.so bench_sud test_correctness

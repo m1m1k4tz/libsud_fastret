@@ -1,0 +1,177 @@
+From: libsud-fastret <noreply@github.com>
+Subject: [PATCH RFC] entry/sud: add PR_SYS_DISPATCH_TRAMPOLINE_ON for zero-SIGSYS SYSRETQ dispatch
+
+On x86-64 Linux, Syscall User Dispatch (SUD) currently traps every blocked
+syscall via SIGSYS delivery (setup_rt_frame + copy_fpstate_to_sigframe +
+fpu__clear_user_states), costing ~1.5-1.6 us on entry even when userspace
+eliminates rt_sigreturn on exit.
+
+Add PR_SYS_DISPATCH_TRAMPOLINE_ON (3) to PR_SET_SYSCALL_USER_DISPATCH. The
+selector argument points to a per-thread userspace control block:
+
+    struct syscall_user_dispatch_trampoline {
+        __u64 selector_ptr;    /* Wine's existing per-thread selector byte */
+        __u64 saved_rip;       /* Written by kernel: exact return RIP (syscall + 2) */
+        __u64 saved_rflags;    /* Written by kernel: exact saved RFLAGS */
+        __u64 trampoline_rip;  /* Canonical userspace trampoline address */
+    };
+
+When a blocked 64-bit syscall traps with TF/RF clear, the kernel rolls back
+orig_ax -> ax, saves RIP and RFLAGS into the TLS control block, clears
+*selector_ptr = SYSCALL_DISPATCH_FILTER_ALLOW, sets regs->ip = regs->cx =
+trampoline_rip and regs->r11 = regs->flags so do_syscall_64() exits via
+hardware SYSRETQ directly to userspace with zero SIGSYS delivery and zero
+FPU/AVX/AVX-512 state clearing. Non-64-bit CS or TF/RF traps fall back
+cleanly to standard SIGSYS delivery.
+
+Tested-ABI: libsud_fastret (__wine_sud_kernel_trampoline)
+Signed-off-by: libsud-fastret <noreply@github.com>
+---
+ include/linux/syscall_user_dispatch_types.h |  2 +
+ include/uapi/linux/prctl.h                  | 10 +++++
+ kernel/entry/syscall_user_dispatch.c        | 70 +++++++++++++++++++++++++++++
+ 3 files changed, 82 insertions(+)
+
+diff --git a/include/linux/syscall_user_dispatch_types.h b/include/linux/syscall_user_dispatch_types.h
+index c0bdd4f..111cabe 100644
+--- a/include/linux/syscall_user_dispatch_types.h
++++ b/include/linux/syscall_user_dispatch_types.h
+@@ -10,6 +10,8 @@ struct syscall_user_dispatch {
+ 	char __user	*selector;
+ 	unsigned long	offset;
+ 	unsigned long	len;
++	struct syscall_user_dispatch_trampoline __user *trampoline_tls;
++	unsigned long	trampoline_rip;
+ 	bool		on_dispatch;
+ };
+ 
+diff --git a/include/uapi/linux/prctl.h b/include/uapi/linux/prctl.h
+index b6ec6f6..dcd84c1 100644
+--- a/include/uapi/linux/prctl.h
++++ b/include/uapi/linux/prctl.h
+@@ -271,6 +271,16 @@ struct prctl_mm_map {
+ # define PR_SYS_DISPATCH_EXCLUSIVE_ON	1
+ /* Enable dispatch for the specified range */
+ # define PR_SYS_DISPATCH_INCLUSIVE_ON	2
++/* Enable zero-SIGSYS SYSRETQ trampoline dispatch (selector arg = trampoline TLS ptr) */
++# define PR_SYS_DISPATCH_TRAMPOLINE_ON	3
++
++struct syscall_user_dispatch_trampoline {
++	__u64 selector_ptr;
++	__u64 saved_rip;
++	__u64 saved_rflags;
++	__u64 trampoline_rip;
++};
++
+ /* Legacy name for backwards compatibility */
+ # define PR_SYS_DISPATCH_ON		PR_SYS_DISPATCH_EXCLUSIVE_ON
+ /* The control values for the user space selector when dispatch is enabled */
+diff --git a/kernel/entry/syscall_user_dispatch.c b/kernel/entry/syscall_user_dispatch.c
+index 7d1dd7f..1046776 100644
+--- a/kernel/entry/syscall_user_dispatch.c
++++ b/kernel/entry/syscall_user_dispatch.c
+@@ -33,6 +33,41 @@ static void trigger_sigsys(struct pt_regs *regs)
+ 	force_sig_info(&info);
+ }
+ 
++static bool try_trampoline_dispatch(struct syscall_user_dispatch *sd,
++				    struct pt_regs *regs)
++{
++#ifdef CONFIG_X86_64
++	struct syscall_user_dispatch_trampoline __user *tls = sd->trampoline_tls;
++	unsigned long saved_rip = instruction_pointer(regs);
++	unsigned long saved_rflags = regs->flags;
++
++	/* Fall back to SIGSYS for compat/32-bit CS or single-step/RF traps */
++	if (unlikely(regs->cs != __USER_CS ||
++		     (saved_rflags & (X86_EFLAGS_TF | X86_EFLAGS_RF))))
++		return false;
++
++	if (unlikely(put_user(saved_rip, &tls->saved_rip) ||
++		     put_user(saved_rflags, &tls->saved_rflags) ||
++		     put_user((char)SYSCALL_DISPATCH_FILTER_ALLOW,
++			      untagged_addr(sd->selector)))) {
++		force_exit_sig(SIGSEGV);
++		return true;
++	}
++
++	/*
++	 * Keep regs->cx == regs->ip and regs->r11 == regs->flags so
++	 * do_syscall_64() takes the fast SYSRETQ exit path instead of IRETQ.
++	 */
++	instruction_pointer_set(regs, sd->trampoline_rip);
++	regs->cx = sd->trampoline_rip;
++	regs->r11 = saved_rflags;
++	sd->on_dispatch = false;
++	return true;
++#else
++	return false;
++#endif
++}
++
+ bool syscall_user_dispatch(struct pt_regs *regs)
+ {
+ 	struct syscall_user_dispatch *sd = &current->syscall_dispatch;
+@@ -61,6 +96,9 @@ bool syscall_user_dispatch(struct pt_regs *regs)
+ 
+ 	sd->on_dispatch = true;
+ 	syscall_rollback(current, regs);
++	if (likely(sd->trampoline_tls) && try_trampoline_dispatch(sd, regs))
++		return true;
++
+ 	trigger_sigsys(regs);
+ 
+ 	return true;
+@@ -70,6 +108,9 @@ static int task_set_syscall_user_dispatch(struct task_struct *task, unsigned lon
+ 					  unsigned long offset, unsigned long len,
+ 					  char __user *selector)
+ {
++	struct syscall_user_dispatch_trampoline __user *tramp_tls = NULL;
++	unsigned long tramp_rip = 0;
++
+ 	switch (mode) {
+ 	case PR_SYS_DISPATCH_OFF:
+ 		if (offset || len || selector)
+@@ -95,6 +136,33 @@ static int task_set_syscall_user_dispatch(struct task_struct *task, unsigned lon
+ 		offset = offset + len;
+ 		len = -len;
+ 		break;
++	case PR_SYS_DISPATCH_TRAMPOLINE_ON: {
++		struct syscall_user_dispatch_trampoline cfg;
++
++		if (!IS_ENABLED(CONFIG_X86_64))
++			return -EINVAL;
++		if (offset && offset + len <= offset)
++			return -EINVAL;
++		if (!selector)
++			return -EFAULT;
++
++		tramp_tls = (struct syscall_user_dispatch_trampoline __user *)
++			untagged_addr(selector);
++		if (!access_ok(tramp_tls, sizeof(*tramp_tls)))
++			return -EFAULT;
++		if (copy_from_user(&cfg, tramp_tls, sizeof(cfg)))
++			return -EFAULT;
++
++		if (!cfg.selector_ptr || !cfg.trampoline_rip)
++			return -EINVAL;
++		if (cfg.trampoline_rip >= TASK_SIZE_MAX ||
++		    !access_ok((void __user *)(uintptr_t)cfg.trampoline_rip, 1))
++			return -EFAULT;
++
++		selector = (char __user *)(uintptr_t)cfg.selector_ptr;
++		tramp_rip = (unsigned long)cfg.trampoline_rip;
++		break;
++	}
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -119,6 +187,8 @@ static int task_set_syscall_user_dispatch(struct task_struct *task, unsigned lon
+ 	task->syscall_dispatch.selector = selector;
+ 	task->syscall_dispatch.offset = offset;
+ 	task->syscall_dispatch.len = len;
++	task->syscall_dispatch.trampoline_tls = tramp_tls;
++	task->syscall_dispatch.trampoline_rip = tramp_rip;
+ 	task->syscall_dispatch.on_dispatch = false;
+ 
+ 	if (mode != PR_SYS_DISPATCH_OFF)

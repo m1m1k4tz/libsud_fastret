@@ -1,5 +1,6 @@
 /* tests/bench_sud.c */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +19,13 @@
 #define SYSCALL_DISPATCH_FILTER_ALLOW 0
 #define SYSCALL_DISPATCH_FILTER_BLOCK 1
 #endif
+
+struct sud_trampoline_tls {
+    volatile char *selector_ptr;
+    uint64_t       saved_rip;
+    uint64_t       saved_rflags;
+    uint64_t       trampoline_rip;
+};
 
 static volatile char g_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
 
@@ -46,9 +54,77 @@ static void stock_wine_sigsys_handler(int sig, siginfo_t *info, void *ucontext_v
 
 typedef uint64_t (*pe_ntqpc_fn)(int64_t *counter_out, int64_t *freq_out);
 
+/* Minimal simulated Stage 2 kernel SYSRETQ arrival into __wine_sud_kernel_trampoline */
+static inline uint64_t invoke_stage2_qpc(int64_t *qpc_out,
+                                         struct sud_trampoline_tls *tls,
+                                         void *trampoline)
+{
+    uint64_t status;
+    __asm__ volatile(
+        "lea 1f(%%rip), %%rax\n\t"
+        "mov %%rax, 8(%[tls])\n\t"          /* tls->saved_rip = 1f */
+        "movq $0x202, 16(%[tls])\n\t"       /* tls->saved_rflags */
+        "mov 0(%[tls]), %%rax\n\t"
+        "movb $0, (%%rax)\n\t"              /* *selector = ALLOW */
+        "mov $0x31, %%eax\n\t"              /* NtQueryPerformanceCounter */
+        "mov %[qpc], %%r10\n\t"             /* arg1 = qpc_out */
+        "xor %%edx, %%edx\n\t"              /* arg2 = NULL */
+        "jmp *%[tramp]\n\t"
+        "1:\n\t"
+        : "=a"(status)
+        : [qpc] "r"(qpc_out), [tls] "r"(tls), [tramp] "r"(trampoline)
+        : "rcx", "rdx", "r10", "r11", "cc", "memory"
+    );
+    return status;
+}
+
+static int run_stage2_bench(int iterations)
+{
+    typedef struct sud_trampoline_tls *(*get_tls_fn)(void);
+    get_tls_fn get_tls = (get_tls_fn)(uintptr_t)dlsym(RTLD_DEFAULT, "sud_fastret_get_trampoline_tls");
+    void *tramp = dlsym(RTLD_DEFAULT, "__wine_sud_kernel_trampoline");
+    if (!get_tls || !tramp) {
+        fprintf(stderr, "Stage 2 bench requires LD_PRELOAD=./libsud_fastret.so\n");
+        return 1;
+    }
+
+    struct sud_trampoline_tls *tls = get_tls();
+    tls->selector_ptr = &g_selector;
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &t0);
+
+    int64_t qpc_val = 0;
+    for (int i = 0; i < iterations; i++) {
+        invoke_stage2_qpc(&qpc_val, tls, tramp);
+    }
+
+    clock_gettime(CLOCK_MONOTONIC_RAW, &t1);
+    tls->selector_ptr = NULL;
+    g_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+
+    double elapsed_ns = (double)(t1.tv_sec - t0.tv_sec) * 1e9 + (double)(t1.tv_nsec - t0.tv_nsec);
+    printf("Iterations : %d\n", iterations);
+    printf("Total time : %.2f ms\n", elapsed_ns / 1e6);
+    printf("Per syscall: %.1f ns/call (last QPC=%ld)\n", elapsed_ns / iterations, (long)qpc_val);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    const int iterations = (argc > 1) ? atoi(argv[1]) : 500000;
+    int stage2 = 0;
+    int iterations = 500000;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--stage2") == 0) {
+            stage2 = 1;
+        } else {
+            iterations = atoi(argv[i]);
+        }
+    }
+
+    if (stage2) {
+        return run_stage2_bench(iterations);
+    }
 
     /* 1. Map an executable page simulating a Windows PE binary's direct syscall stub */
     void *pe_page = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,

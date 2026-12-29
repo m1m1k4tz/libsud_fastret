@@ -62,14 +62,19 @@ make bench    # Run 500,000-call NtQueryPerformanceCounter benchmark
 
 ## Benchmark (Linux 6.18.65 x86_64, 500,000 `NtQueryPerformanceCounter` calls)
 
-| Mode | Total Time | Per Syscall | Saved vs Baseline | Reduction | Speedup |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| Baseline (`SIGSYS` + `rt_sigreturn`) | 1818.86 ms | **3,637.7 ns/call** | — | — | 1.00× |
-| Fast-Return (`SUD_FASTRET_STATS=1 LD_PRELOAD`) | 1084.21 ms | **2,168.4 ns/call** | **1,469.3 ns/call** | **40.4%** | **1.68×** |
+| Mode | Total Time | Per Syscall | Saved vs Baseline | Speedup |
+| :--- | ---: | ---: | ---: | ---: |
+| Baseline (`SIGSYS` + `rt_sigreturn`) | 1593.32 ms | **3,186.6 ns/call** | — | 1.00× |
+| Stage 1 Fast-Return (`LD_PRELOAD`, zero `rt_sigreturn`) | 1068.74 ms | **2,137.5 ns/call** | **1,049.1 ns/call** (-32.9%) | **1.49×** |
+| Stage 2 Trampoline (`__wine_sud_kernel_trampoline` user-space floor, zero `SIGSYS`/`xsave`) | 43.68 ms | **87.4 ns/call** | **3,099.2 ns/call** (-97.3%) | **36.5×** *(user-space floor)* |
+
+## Stage 2 Linux Kernel RFC Patch (`PR_SYS_DISPATCH_TRAMPOLINE_ON`)
+
+An upstream-ready RFC patch for Linux 6.x x86_64 is included at [`kernel/0001-entry-sud-add-PR_SYS_DISPATCH_TRAMPOLINE_ON.patch`](kernel/0001-entry-sud-add-PR_SYS_DISPATCH_TRAMPOLINE_ON.patch) (verified cleanly via `git apply --check` against `torvalds/linux`). It adds `PR_SYS_DISPATCH_TRAMPOLINE_ON` (`3`) to `PR_SET_SYSCALL_USER_DISPATCH`, setting `regs->ip = regs->cx = trampoline_rip` and `regs->r11 = regs->flags` so `do_syscall_64()` exits directly via hardware `SYSRETQ` into `__wine_sud_kernel_trampoline` without `SIGSYS` delivery or `fpu__clear_user_states()`.
 
 ## Environment Variables
 
-- `SUD_FASTRET_STATS=1` — Prints SSN source (`ntdll.dll PE exports` vs `Win10/11 defaults`), trapped Windows `Nt*` syscall hit counts, and fast-return vs fallback totals on process exit.
+- `SUD_FASTRET_STATS=1` — Prints SSN source (`ntdll.dll PE exports` vs `Win10/11 defaults`), trapped Windows `Nt*` syscall hit counts, and Stage 1/2 fast-return vs fallback totals on process exit.
 - `SUD_FASTRET_ENABLE=0` — Runtime kill-switch that forces all `SIGSYS` traps through Wine's original handler.
 - `SUD_FASTRET_STAGE2=1` — Attempts `PR_SYS_DISPATCH_TRAMPOLINE_ON` (`3`) kernel upgrade targeting `__wine_sud_kernel_trampoline`, falling back transparently to Stage 1 `SIGSYS` fast-return on stock kernels.
 
