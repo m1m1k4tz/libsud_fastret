@@ -32,7 +32,11 @@
 #include "../include/sud_posture.h"
 #include "../third_party/eac-ebpf/Kernel/ProcessProtectionEvents.h"
 
+#include <openssl/bio.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #ifndef SYS_pidfd_open
 #define SYS_pidfd_open 434
@@ -490,8 +494,8 @@ static void test_tcg_event_log_replay(void)
 {
     const char *name = "test_tcg_event_log_replay";
 
-    /* Build a minimal valid TCG Crypto Agile (Spec ID Event03 + 1 SHA-256 PCR0 event) log */
-    uint8_t log[256];
+    /* Build a valid TCG Crypto Agile log with Spec ID Event03 + PCR7 SecureBoot=1 + PCR8 cmdline */
+    uint8_t log[512];
     memset(log, 0, sizeof(log));
     size_t off = 0;
 
@@ -502,18 +506,42 @@ static void test_tcg_event_log_replay(void)
     put_le32(log + off, 16); off += 4;
     memcpy(log + off, "Spec ID Event03", 16); off += 16;
 
-    /* Event 1: pcr=0, type=1, count=1, alg=SHA256(0x000b), digest=0x42..42, ev_size=4, "OGI\0" */
+    /* Event 1 (PCR 7): EV_EFI_VARIABLE_DRIVER_CONFIG (0x80000001) SecureBoot = 1 */
+    uint8_t sb_ev[64];
+    memset(sb_ev, 0, sizeof(sb_ev));
+    /* GUID(16) + UnicodeNameLength(8)=10 + VariableDataLength(8)=1 + "SecureBoot" UTF-16LE + 0x01 */
+    put_le32(sb_ev + 16, 10);
+    put_le32(sb_ev + 24, 1);
+    const char *sb_name = "SecureBoot";
+    for (int i = 0; i < 10; i++) {
+        sb_ev[32 + i * 2] = (uint8_t)sb_name[i];
+        sb_ev[32 + i * 2 + 1] = 0;
+    }
+    sb_ev[32 + 20] = 1;
+    uint32_t sb_ev_sz = 32 + 20 + 1;
+
     uint8_t ev_dig[32];
     memset(ev_dig, 0x42, sizeof(ev_dig));
-    put_le32(log + off, 0); off += 4;
-    put_le32(log + off, 1); off += 4;
+    put_le32(log + off, 7); off += 4;
+    put_le32(log + off, 0x80000001U); off += 4;
     put_le32(log + off, 1); off += 4;
     put_le16(log + off, 0x000bU); off += 2;
     memcpy(log + off, ev_dig, 32); off += 32;
-    put_le32(log + off, 4); off += 4;
-    memcpy(log + off, "OGI", 4); off += 4;
+    put_le32(log + off, sb_ev_sz); off += 4;
+    memcpy(log + off, sb_ev, sb_ev_sz); off += sb_ev_sz;
 
-    /* Compute expected PCR0 = SHA-256(0x00*32 || ev_dig) */
+    /* Event 2 (PCR 8): EV_IPL (0x0000000d) Linux kernel cmdline */
+    const char *cmdline = "grub_kernel_cmdline root=/dev/nvme0n1 lockdown=integrity lsm=lockdown,bpf iommu.passthrough=0 module.sig_enforce=1";
+    uint32_t cmd_sz = (uint32_t)strlen(cmdline);
+    put_le32(log + off, 8); off += 4;
+    put_le32(log + off, 0x0000000dU); off += 4;
+    put_le32(log + off, 1); off += 4;
+    put_le16(log + off, 0x000bU); off += 2;
+    memcpy(log + off, ev_dig, 32); off += 32;
+    put_le32(log + off, cmd_sz); off += 4;
+    memcpy(log + off, cmdline, cmd_sz); off += cmd_sz;
+
+    /* Compute expected PCR7 = SHA-256(0x00*32 || ev_dig) */
     uint8_t expected_pcrs[SUD_QUOTE_MAX_PCRS][32];
     memset(expected_pcrs, 0, sizeof(expected_pcrs));
     uint8_t zero32[32];
@@ -523,27 +551,34 @@ static void test_tcg_event_log_replay(void)
     EVP_DigestInit_ex(mctx, EVP_sha256(), NULL);
     EVP_DigestUpdate(mctx, zero32, 32);
     EVP_DigestUpdate(mctx, ev_dig, 32);
-    EVP_DigestFinal_ex(mctx, expected_pcrs[0], &dlen);
+    EVP_DigestFinal_ex(mctx, expected_pcrs[7], &dlen);
     EVP_MD_CTX_free(mctx);
 
     uint8_t replayed[SUD_QUOTE_MAX_PCRS][32];
     uint32_t entries = 0;
     bool matches = false;
-    int rc = ogi_replay_tcg_event_log_sha256(log, off, expected_pcrs, replayed, &entries, &matches);
-    if (rc != 0 || entries != 1 || !matches) {
-        FAIL(name, "valid TCG log replay failed (rc=%d entries=%u matches=%d)", rc, entries, matches);
+    struct ogi_tcg_boot_claims claims;
+    int rc = ogi_replay_tcg_event_log_ex(log, off, expected_pcrs, replayed, &entries, &matches, &claims);
+    if (rc != 0 || entries != 2 || !matches ||
+        !claims.secure_boot_seen || !claims.secure_boot_enabled ||
+        !claims.cmdline_seen || !claims.cmdline_lockdown ||
+        !claims.cmdline_lsm_bpf || !claims.cmdline_iommu_strict || !claims.cmdline_sig_enforce) {
+        FAIL(name, "TCG log replay/claims failed (rc=%d entries=%u matches=%d sb=%d/%d cmd=%d/%d/%d/%d)",
+             rc, entries, matches, claims.secure_boot_seen, claims.secure_boot_enabled,
+             claims.cmdline_lockdown, claims.cmdline_lsm_bpf,
+             claims.cmdline_iommu_strict, claims.cmdline_sig_enforce);
         return;
     }
 
-    /* Tamper PCR0 and assert mismatch is detected */
-    expected_pcrs[0][0] ^= 0xffU;
+    /* Tamper PCR7 and assert mismatch is detected */
+    expected_pcrs[7][0] ^= 0xffU;
     rc = ogi_replay_tcg_event_log_sha256(log, off, expected_pcrs, replayed, &entries, &matches);
     if (rc != 0 || matches) {
-        FAIL(name, "tampered PCR0 was not detected by TCG log replay");
+        FAIL(name, "tampered PCR7 was not detected by TCG log replay");
         return;
     }
 
-    PASS(name, " (Spec ID Event03 + TCG_PCR_EVENT2 SHA-256 replay verified; tampered PCR0 rejected)");
+    PASS(name, " (Spec ID Event03 + PCR7 SecureBoot=1 + PCR8 cmdline claims verified; tampered PCR7 rejected)");
 }
 
 static void test_ek_ak_query(const char *sock_path)
@@ -557,31 +592,198 @@ static void test_ek_ak_query(const char *sock_path)
         SKIP(name, "no TPM/swtpm attached to daemon");
         return;
     }
-    if (rc != 0 || !blob || blob_len < sizeof(struct sud_tpm_ek_ak_info)) {
+    struct ogi_ek_ak_parsed ekak;
+    if (rc != 0 || !blob || ogi_parse_ek_ak_blob(blob, blob_len, &ekak) != 0) {
         free(blob);
-        FAIL(name, "ogi_get_ek_ak failed rc=%d status=%u len=%zu", rc, resp.status, blob_len);
+        FAIL(name, "ogi_get_ek_ak / parse failed rc=%d status=%u len=%zu", rc, resp.status, blob_len);
         return;
     }
-    struct sud_tpm_ek_ak_info info;
-    memcpy(&info, blob, sizeof(info));
-    size_t expect = sizeof(info) + info.ek_pub_len + info.ek_cert_len +
-                    info.ak_pub_len + info.ak_name_len;
+
+    /* Live cryptographic round-trip: OpenSSL ogi_make_credential -> TPM2_ActivateCredential */
+    uint8_t secret[32];
+    for (int i = 0; i < 32; i++) secret[i] = (uint8_t)(0x5A ^ (i * 7));
+    uint8_t cred_blob[128];
+    size_t cred_blob_len = sizeof(cred_blob);
+    uint8_t enc_secret[256];
+    size_t enc_secret_len = sizeof(enc_secret);
+    char mk_err[192] = {0};
+
+    if (ogi_make_credential(ekak.ek_pub, ekak.ek_pub_len,
+                            ekak.ak_name, ekak.ak_name_len,
+                            secret, sizeof(secret),
+                            cred_blob, &cred_blob_len,
+                            enc_secret, &enc_secret_len,
+                            mk_err, sizeof(mk_err)) != 0) {
+        free(blob);
+        FAIL(name, "ogi_make_credential failed: %s", mk_err);
+        return;
+    }
+
+    struct sud_attest_resp act_resp;
+    int arc = ogi_activate_credential(sock_path, cred_blob, cred_blob_len,
+                                      enc_secret, enc_secret_len, &act_resp);
     free(blob);
-    if (info.magic != SUD_EK_AK_MAGIC || info.version != SUD_EK_AK_VERSION ||
-        expect != blob_len || info.ek_pub_len == 0 || info.ak_pub_len != 65 ||
-        info.ak_name_len < 34) {
-        FAIL(name, "malformed EK/AK blob (ek_pub=%u ak_pub=%u ak_name=%u)",
-             info.ek_pub_len, info.ak_pub_len, info.ak_name_len);
+    if (arc != 0 || act_resp.status != SUD_ATTEST_STATUS_OK ||
+        act_resp.quote_len != sizeof(secret) ||
+        memcmp(act_resp.quote_digest, secret, sizeof(secret)) != 0) {
+        FAIL(name, "live ActivateCredential mismatch (arc=%d status=%u len=%u)",
+             arc, act_resp.status, act_resp.quote_len);
         return;
     }
-    PASS(name, " (EK TPM2B_PUBLIC=%uB, EK_cert=%uB, AK_pub=%uB, AK_name=%uB)",
-         info.ek_pub_len, info.ek_cert_len, info.ak_pub_len, info.ak_name_len);
+
+    PASS(name, " (EK=%zuB, AK_name=%zuB; live OpenSSL MakeCredential -> TPM2 ActivateCredential 32B secret verified!)",
+         ekak.ek_pub_len, ekak.ak_name_len);
+}
+
+static void test_cookie_session_lifecycle(const char *sock_path)
+{
+    const char *name = "test_cookie_session_lifecycle";
+    int pfd = (int)syscall(SYS_pidfd_open, (pid_t)getpid(), 0U);
+    ogi_session_t *sess = NULL;
+    int rc = ogi_session_open(sock_path, 0, pfd,
+                              SUD_ATTEST_FLAG_SUB_DENIALS | SUD_ATTEST_FLAG_SUB_DROPS,
+                              &sess);
+    if (pfd >= 0) close(pfd);
+    if (rc != 0 || !sess || ogi_session_cookie(sess) == 0 || ogi_session_event_fd(sess) < 0) {
+        ogi_session_close(sess);
+        FAIL(name, "ogi_session_open failed");
+        return;
+    }
+
+    struct sud_attest_resp sresp;
+    rc = ogi_status_cookie(sock_path, ogi_session_cookie(sess), &sresp);
+    if (rc != 0 || sresp.status != SUD_ATTEST_STATUS_OK ||
+        sresp.cookie != ogi_session_cookie(sess)) {
+        ogi_session_close(sess);
+        FAIL(name, "ogi_status_cookie failed rc=%d status=%u", rc, sresp.status);
+        return;
+    }
+
+    char tmp_path[] = "/tmp/ogi-sess-XXXXXX";
+    int tfd = mkstemp(tmp_path);
+    if (tfd >= 0) {
+        close(tfd);
+        rc = ogi_session_lock_path(sess, tmp_path);
+        unlink(tmp_path);
+        if (rc != 0) {
+            ogi_session_close(sess);
+            FAIL(name, "ogi_session_lock_path (BY_COOKIE) failed");
+            return;
+        }
+    }
+
+    uint64_t saved_cookie = ogi_session_cookie(sess);
+    ogi_session_close(sess);
+
+    /* Confirm session was unregistered by cookie */
+    struct sud_attest_resp after;
+    if (ogi_status_cookie(sock_path, saved_cookie, &after) == 0 && after.cookie != 0) {
+        FAIL(name, "session cookie still active after ogi_session_close()");
+        return;
+    }
+
+    PASS(name, " (ogi_session_t pidfd open + BY_COOKIE status/lock_path/subscribe/close verified)");
+}
+
+static void test_ek_cert_verification(void)
+{
+    const char *name = "test_ek_cert_verification";
+    EVP_PKEY *ca_key = EVP_RSA_gen(2048);
+    EVP_PKEY *ek_key = EVP_RSA_gen(2048);
+    EVP_PKEY *bad_ca_key = EVP_RSA_gen(2048);
+    X509 *ca_cert = X509_new();
+    X509 *ek_cert = X509_new();
+    X509 *bad_ca = X509_new();
+    BIO *ca_bio = BIO_new(BIO_s_mem());
+    BIO *bad_bio = BIO_new(BIO_s_mem());
+    unsigned char *ek_der = NULL;
+
+    if (!ca_key || !ek_key || !bad_ca_key || !ca_cert || !ek_cert || !bad_ca || !ca_bio || !bad_bio) {
+        FAIL(name, "OpenSSL allocation failed");
+        goto out;
+    }
+
+    /* Self-signed test TPM Manufacturer CA (X.509v3 CA:TRUE) */
+    X509_set_version(ca_cert, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(ca_cert), 1);
+    X509_gmtime_adj(X509_getm_notBefore(ca_cert), -3600);
+    X509_gmtime_adj(X509_getm_notAfter(ca_cert), 86400);
+    X509_set_pubkey(ca_cert, ca_key);
+    X509_NAME_add_entry_by_txt(X509_get_subject_name(ca_cert), "CN", MBSTRING_ASC,
+                               (const unsigned char *)"Test-TPM-Root-CA", -1, -1, 0);
+    X509_set_issuer_name(ca_cert, X509_get_subject_name(ca_cert));
+    {
+        X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, NULL, NID_basic_constraints, "critical,CA:TRUE");
+        if (ext) {
+            X509_add_ext(ca_cert, ext, -1);
+            X509_EXTENSION_free(ext);
+        }
+    }
+    X509_sign(ca_cert, ca_key, EVP_sha256());
+
+    /* Unrelated untrusted CA (X.509v3 CA:TRUE) */
+    X509_set_version(bad_ca, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(bad_ca), 2);
+    X509_gmtime_adj(X509_getm_notBefore(bad_ca), -3600);
+    X509_gmtime_adj(X509_getm_notAfter(bad_ca), 86400);
+    X509_set_pubkey(bad_ca, bad_ca_key);
+    X509_NAME_add_entry_by_txt(X509_get_subject_name(bad_ca), "CN", MBSTRING_ASC,
+                               (const unsigned char *)"Untrusted-CA", -1, -1, 0);
+    X509_set_issuer_name(bad_ca, X509_get_subject_name(bad_ca));
+    {
+        X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, NULL, NID_basic_constraints, "critical,CA:TRUE");
+        if (ext) {
+            X509_add_ext(bad_ca, ext, -1);
+            X509_EXTENSION_free(ext);
+        }
+    }
+    X509_sign(bad_ca, bad_ca_key, EVP_sha256());
+
+    /* Leaf EK certificate signed by Test-TPM-Root-CA */
+    X509_set_version(ek_cert, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(ek_cert), 42);
+    X509_gmtime_adj(X509_getm_notBefore(ek_cert), -3600);
+    X509_gmtime_adj(X509_getm_notAfter(ek_cert), 86400);
+    X509_set_pubkey(ek_cert, ek_key);
+    X509_NAME_add_entry_by_txt(X509_get_subject_name(ek_cert), "CN", MBSTRING_ASC,
+                               (const unsigned char *)"Test-TPM-EK", -1, -1, 0);
+    X509_set_issuer_name(ek_cert, X509_get_subject_name(ca_cert));
+    X509_sign(ek_cert, ca_key, EVP_sha256());
+
+    int der_len = i2d_X509(ek_cert, &ek_der);
+    PEM_write_bio_X509(ca_bio, ca_cert);
+    PEM_write_bio_X509(bad_bio, bad_ca);
+    char *ca_pem = NULL, *bad_pem = NULL;
+    long ca_pem_len = BIO_get_mem_data(ca_bio, &ca_pem);
+    long bad_pem_len = BIO_get_mem_data(bad_bio, &bad_pem);
+
+    char err[192] = {0};
+    int ok_rc = ogi_verify_ek_cert(ek_der, (size_t)der_len, NULL, 0,
+                                   NULL, ca_pem, (size_t)ca_pem_len, err, sizeof(err));
+    int bad_rc = ogi_verify_ek_cert(ek_der, (size_t)der_len, NULL, 0,
+                                    NULL, bad_pem, (size_t)bad_pem_len, err, sizeof(err));
+    if (ok_rc == 0 && bad_rc != 0) {
+        PASS(name, " (X.509 EK cert trusted CA verified; untrusted CA rejected)");
+    } else {
+        FAIL(name, "ok_rc=%d bad_rc=%d err=%s", ok_rc, bad_rc, err);
+    }
+
+out:
+    OPENSSL_free(ek_der);
+    BIO_free(ca_bio);
+    BIO_free(bad_bio);
+    X509_free(ca_cert);
+    X509_free(ek_cert);
+    X509_free(bad_ca);
+    EVP_PKEY_free(ca_key);
+    EVP_PKEY_free(ek_key);
+    EVP_PKEY_free(bad_ca_key);
 }
 
 int main(int argc, char **argv)
 {
     const char *sock_path = SUD_ATTEST_DEFAULT_SOCK;
-    int max_per_uid = 4;
+    int max_per_uid = 8;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
@@ -594,9 +796,11 @@ int main(int argc, char **argv)
     printf("=== OGI Attestation & Broker Security Audit Suite (sock=%s) ===\n", sock_path);
     test_posture_report_invariants();
     test_tcg_event_log_replay();
+    test_ek_cert_verification();
     test_malformed_ipc_fuzz(sock_path);
     test_csprng_cookies(sock_path);
     test_pidfd_register_and_rejection(sock_path);
+    test_cookie_session_lifecycle(sock_path);
     test_per_uid_quota_and_cross_uid_denial(sock_path, max_per_uid);
     test_lock_file_fd_validation(sock_path);
     test_subscriber_limit_and_cleanup(sock_path);

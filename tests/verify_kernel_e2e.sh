@@ -216,6 +216,7 @@ cp "$REPO_ROOT/build/sud-attest-check"     "$WORK/sud-attest-check"
 cp "$REPO_ROOT/build/sud-attest-verify"    "$WORK/sud-attest-verify"
 cp "$REPO_ROOT/build/test_attest_security" "$WORK/test_attest_security"
 cp "$REPO_ROOT/build/mock_vendor_ac"       "$WORK/mock_vendor_ac"
+cp "$REPO_ROOT/build/mock_ac_server"       "$WORK/mock_ac_server"
 
 # Patch test_correctness_dt with DT_NEEDED=libsud_fastret.so (RPATH=/ so zero LD_PRELOAD needed!)
 "$REPO_ROOT/scripts/patch_proton_dt_needed.sh" --add "$WORK/test_correctness_dt" --rpath "/" >/dev/null
@@ -242,6 +243,7 @@ copy_deps "$WORK/sud-attest-check"
 copy_deps "$WORK/sud-attest-verify"
 copy_deps "$WORK/test_attest_security"
 copy_deps "$WORK/mock_vendor_ac"
+copy_deps "$WORK/mock_ac_server"
 copy_deps "$WORK/probe_tamper"
 
 # libtss2-tctildr dlopen()s libtss2-tcti-device.so.0 at runtime for device:/dev/tpmrm0

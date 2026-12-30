@@ -8,6 +8,7 @@
 #include "../include/ogi_client.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,14 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+static void encode_cookie_nonce(uint8_t nonce[32], uint64_t cookie)
+{
+    memset(nonce, 0, 32);
+    for (int i = 0; i < 8; i++) {
+        nonce[i] = (uint8_t)((cookie >> (i * 8)) & 0xffU);
+    }
+}
 
 static int ogi_connect_sock(const char *sock_path)
 {
@@ -193,10 +202,36 @@ int ogi_unregister_pidfd(const char *sock_path, int target_pidfd,
                           SUD_ATTEST_FLAG_PIDFD, NULL, target_pidfd, resp_out);
 }
 
+int ogi_unregister_cookie(const char *sock_path, uint64_t cookie,
+                          struct sud_attest_resp *resp_out)
+{
+    if (cookie == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint8_t cbuf[32];
+    encode_cookie_nonce(cbuf, cookie);
+    return ogi_simple_rpc(sock_path, SUD_ATTEST_OP_UNREGISTER, 0,
+                          SUD_ATTEST_FLAG_BY_COOKIE, cbuf, -1, resp_out);
+}
+
 int ogi_status(const char *sock_path, uint32_t target_pid,
                struct sud_attest_resp *resp_out)
 {
     return ogi_simple_rpc(sock_path, SUD_ATTEST_OP_STATUS, target_pid, 0, NULL, -1, resp_out);
+}
+
+int ogi_status_cookie(const char *sock_path, uint64_t cookie,
+                      struct sud_attest_resp *resp_out)
+{
+    if (cookie == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint8_t cbuf[32];
+    encode_cookie_nonce(cbuf, cookie);
+    return ogi_simple_rpc(sock_path, SUD_ATTEST_OP_STATUS, 0,
+                          SUD_ATTEST_FLAG_BY_COOKIE, cbuf, -1, resp_out);
 }
 
 int ogi_lock_file_fd(const char *sock_path, uint32_t target_pid, int file_fd,
@@ -207,6 +242,19 @@ int ogi_lock_file_fd(const char *sock_path, uint32_t target_pid, int file_fd,
         return -1;
     }
     return ogi_simple_rpc(sock_path, SUD_ATTEST_OP_LOCK_FILE, target_pid, 0, NULL, file_fd, resp_out);
+}
+
+int ogi_lock_file_cookie(const char *sock_path, uint64_t cookie, int file_fd,
+                         struct sud_attest_resp *resp_out)
+{
+    if (cookie == 0 || file_fd < 0) {
+        errno = (file_fd < 0) ? EBADF : EINVAL;
+        return -1;
+    }
+    uint8_t cbuf[32];
+    encode_cookie_nonce(cbuf, cookie);
+    return ogi_simple_rpc(sock_path, SUD_ATTEST_OP_LOCK_FILE, 0,
+                          SUD_ATTEST_FLAG_BY_COOKIE, cbuf, file_fd, resp_out);
 }
 
 int ogi_request_quote(const char *sock_path, const uint8_t nonce[32], bool include_event_log,
@@ -370,8 +418,9 @@ int ogi_activate_credential(const char *sock_path,
     return 0;
 }
 
-int ogi_subscribe_pid(const char *sock_path, uint32_t sub_flags, uint32_t filter_pid,
-                      struct sud_attest_resp *resp_out)
+static int ogi_subscribe_internal(const char *sock_path, uint32_t sub_flags,
+                                  uint32_t filter_pid, uint64_t cookie,
+                                  struct sud_attest_resp *resp_out)
 {
     int fd = ogi_connect_sock(sock_path);
     if (fd < 0) {
@@ -383,8 +432,14 @@ int ogi_subscribe_pid(const char *sock_path, uint32_t sub_flags, uint32_t filter
     req.magic   = SUD_ATTEST_IPC_MAGIC;
     req.version = SUD_ATTEST_IPC_VERSION;
     req.op      = SUD_ATTEST_OP_SUBSCRIBE;
-    req.flags   = sub_flags | (filter_pid != 0 ? SUD_ATTEST_FLAG_SUB_FILTER_PID : 0U);
-    req.pid     = filter_pid;
+    req.flags   = sub_flags;
+    if (cookie != 0) {
+        req.flags |= SUD_ATTEST_FLAG_BY_COOKIE;
+        encode_cookie_nonce(req.nonce, cookie);
+    } else if (filter_pid != 0) {
+        req.flags |= SUD_ATTEST_FLAG_SUB_FILTER_PID;
+        req.pid = filter_pid;
+    }
 
     struct sud_attest_resp resp;
     memset(&resp, 0, sizeof(resp));
@@ -400,10 +455,26 @@ int ogi_subscribe_pid(const char *sock_path, uint32_t sub_flags, uint32_t filter
     return fd;
 }
 
+int ogi_subscribe_pid(const char *sock_path, uint32_t sub_flags, uint32_t filter_pid,
+                      struct sud_attest_resp *resp_out)
+{
+    return ogi_subscribe_internal(sock_path, sub_flags, filter_pid, 0, resp_out);
+}
+
+int ogi_subscribe_cookie(const char *sock_path, uint32_t sub_flags, uint64_t cookie,
+                         struct sud_attest_resp *resp_out)
+{
+    if (cookie == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return ogi_subscribe_internal(sock_path, sub_flags, 0, cookie, resp_out);
+}
+
 int ogi_subscribe(const char *sock_path, uint32_t sub_flags,
                   struct sud_attest_resp *resp_out)
 {
-    return ogi_subscribe_pid(sock_path, sub_flags, 0, resp_out);
+    return ogi_subscribe_internal(sock_path, sub_flags, 0, 0, resp_out);
 }
 
 int ogi_recv_event(int sub_fd, int timeout_ms, struct sud_event_hdr *hdr_out,
@@ -442,4 +513,149 @@ void ogi_close(int fd)
     if (fd >= 0) {
         close(fd);
     }
+}
+
+/* =========================================================================
+ * High-Level Vendor Session Handle (ogi_session_t)
+ * ========================================================================= */
+struct ogi_session {
+    char     sock_path[108];
+    uint64_t cookie;
+    uint32_t posture_mask;
+    bool     ebpf_active;
+    int      sub_fd;
+};
+
+int ogi_session_open(const char *sock_path, uint32_t target_pid, int target_pidfd,
+                     uint32_t sub_flags, ogi_session_t **sess_out)
+{
+    if (!sess_out) {
+        errno = EINVAL;
+        return -1;
+    }
+    *sess_out = NULL;
+
+    const char *path = (sock_path && sock_path[0]) ? sock_path : SUD_ATTEST_DEFAULT_SOCK;
+    if (strlen(path) >= sizeof(((struct ogi_session *)0)->sock_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    struct sud_attest_resp resp;
+    int rc = (target_pidfd >= 0)
+                 ? ogi_register_pidfd(path, target_pidfd, 0, NULL, &resp)
+                 : ogi_register(path, target_pid, 0, NULL, &resp);
+    if (rc != 0 || resp.status != SUD_ATTEST_STATUS_OK || resp.cookie == 0) {
+        return -1;
+    }
+
+    struct ogi_session *s = calloc(1, sizeof(*s));
+    if (!s) {
+        (void)ogi_unregister_cookie(path, resp.cookie, NULL);
+        return -1;
+    }
+    snprintf(s->sock_path, sizeof(s->sock_path), "%s", path);
+    s->cookie       = resp.cookie;
+    s->posture_mask = resp.posture_mask;
+    s->ebpf_active  = (resp.ebpf_active != 0);
+    s->sub_fd       = -1;
+
+    if (sub_flags != 0) {
+        s->sub_fd = ogi_subscribe_cookie(path, sub_flags, s->cookie, NULL);
+        if (s->sub_fd < 0) {
+            (void)ogi_unregister_cookie(path, s->cookie, NULL);
+            free(s);
+            return -1;
+        }
+    }
+
+    *sess_out = s;
+    return 0;
+}
+
+uint64_t ogi_session_cookie(const ogi_session_t *sess)
+{
+    return sess ? sess->cookie : 0;
+}
+
+uint32_t ogi_session_posture_mask(const ogi_session_t *sess)
+{
+    return sess ? sess->posture_mask : 0;
+}
+
+bool ogi_session_ebpf_active(const ogi_session_t *sess)
+{
+    return sess ? sess->ebpf_active : false;
+}
+
+int ogi_session_event_fd(const ogi_session_t *sess)
+{
+    return sess ? sess->sub_fd : -1;
+}
+
+int ogi_session_lock_fd(ogi_session_t *sess, int file_fd)
+{
+    if (!sess || file_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct sud_attest_resp resp;
+    if (ogi_lock_file_cookie(sess->sock_path, sess->cookie, file_fd, &resp) != 0 ||
+        resp.status != SUD_ATTEST_STATUS_OK) {
+        return -1;
+    }
+    return 0;
+}
+
+int ogi_session_lock_path(ogi_session_t *sess, const char *path)
+{
+    if (!sess || !path || !path[0]) {
+        errno = EINVAL;
+        return -1;
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    int rc = ogi_session_lock_fd(sess, fd);
+    close(fd);
+    return rc;
+}
+
+int ogi_session_quote(ogi_session_t *sess, const uint8_t nonce[32], bool include_event_log,
+                      uint8_t **bundle_out, size_t *bundle_len_out,
+                      struct sud_attest_resp *resp_out)
+{
+    if (!sess) {
+        errno = EINVAL;
+        return -1;
+    }
+    return ogi_request_quote(sess->sock_path, nonce, include_event_log,
+                             bundle_out, bundle_len_out, resp_out);
+}
+
+int ogi_session_poll_event(ogi_session_t *sess, int timeout_ms,
+                           struct sud_event_hdr *hdr_out,
+                           void *payload_buf, size_t payload_cap)
+{
+    if (!sess || sess->sub_fd < 0) {
+        return -1;
+    }
+    return ogi_recv_event(sess->sub_fd, timeout_ms, hdr_out, payload_buf, payload_cap);
+}
+
+void ogi_session_close(ogi_session_t *sess)
+{
+    if (!sess) {
+        return;
+    }
+    if (sess->sub_fd >= 0) {
+        ogi_close(sess->sub_fd);
+        sess->sub_fd = -1;
+    }
+    if (sess->cookie != 0) {
+        (void)ogi_unregister_cookie(sess->sock_path, sess->cookie, NULL);
+        sess->cookie = 0;
+    }
+    free(sess);
 }

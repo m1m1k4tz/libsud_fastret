@@ -5,6 +5,8 @@ test_correctness
 test_kernel_security
 test_userspace_security
 build/
+build-cmake/
+bindings/rust/ogi-verify/target/
 *.o
 
 # Local tooling / state

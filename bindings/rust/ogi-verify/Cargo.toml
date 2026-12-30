@@ -1,0 +1,8 @@
+[package]
+name = "ogi-verify"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-libtss2 OpenSSL TPM2 Quote, MakeCredential & TCG Event Log verifier bindings for open-gaming-integrity"
+
+[dependencies]

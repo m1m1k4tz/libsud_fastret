@@ -27,6 +27,7 @@
 #define SUD_ATTEST_FLAG_SUB_DROPS      (1U << 6) /* Stream sud_drop_stats on ringbuf drops */
 #define SUD_ATTEST_FLAG_PIDFD          (1U << 7) /* Target PID passed via SCM_RIGHTS pidfd */
 #define SUD_ATTEST_FLAG_SUB_FILTER_PID (1U << 8) /* Filter subscribed events to req.pid */
+#define SUD_ATTEST_FLAG_BY_COOKIE      (1U << 9) /* Lookup target slot by LE64 cookie in nonce[0..7] */
 
 /* Response status codes */
 #define SUD_ATTEST_STATUS_OK          0U
@@ -74,8 +75,14 @@ struct sud_attest_resp {
     uint8_t  quote_digest[32];
 };
 
-_Static_assert(sizeof(struct sud_attest_req) == 48, "sud_attest_req ABI size");
-_Static_assert(sizeof(struct sud_attest_resp) == 64, "sud_attest_resp ABI size");
+#ifdef __cplusplus
+#define SUD_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+#else
+#define SUD_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+#endif
+
+SUD_STATIC_ASSERT(sizeof(struct sud_attest_req) == 48, "sud_attest_req ABI size");
+SUD_STATIC_ASSERT(sizeof(struct sud_attest_resp) == 64, "sud_attest_resp ABI size");
 
 /*
  * Self-contained remote-verifiable TPM 2.0 Quote Bundle returned after
@@ -121,7 +128,7 @@ struct sud_tpm_quote_bundle {
     uint32_t ebpf_active;
 };
 
-_Static_assert(sizeof(struct sud_tpm_quote_bundle) == 336, "sud_tpm_quote_bundle ABI size");
+SUD_STATIC_ASSERT(sizeof(struct sud_tpm_quote_bundle) == 336, "sud_tpm_quote_bundle ABI size");
 
 /*
  * TPM 2.0 Endorsement Key (EK) + Attestation Key (AK) identity payload returned
@@ -155,8 +162,8 @@ struct sud_tpm_activate_req {
     uint32_t enc_secret_len;
 };
 
-_Static_assert(sizeof(struct sud_tpm_ek_ak_info) == 32, "sud_tpm_ek_ak_info ABI size");
-_Static_assert(sizeof(struct sud_tpm_activate_req) == 8, "sud_tpm_activate_req ABI size");
+SUD_STATIC_ASSERT(sizeof(struct sud_tpm_ek_ak_info) == 32, "sud_tpm_ek_ak_info ABI size");
+SUD_STATIC_ASSERT(sizeof(struct sud_tpm_activate_req) == 8, "sud_tpm_activate_req ABI size");
 
 /*
  * Framed vendor event stream header sent on SUD_ATTEST_OP_SUBSCRIBE connections.
@@ -184,7 +191,7 @@ struct sud_drop_stats {
     uint32_t mapped_file_count;
 };
 
-_Static_assert(sizeof(struct sud_event_hdr) == 16, "sud_event_hdr ABI size");
-_Static_assert(sizeof(struct sud_drop_stats) == 24, "sud_drop_stats ABI size");
+SUD_STATIC_ASSERT(sizeof(struct sud_event_hdr) == 16, "sud_event_hdr ABI size");
+SUD_STATIC_ASSERT(sizeof(struct sud_drop_stats) == 24, "sud_drop_stats ABI size");
 
 #endif /* SUD_ATTEST_IPC_H */

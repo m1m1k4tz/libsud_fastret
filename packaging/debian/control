@@ -1,0 +1,23 @@
+Source: open-gaming-integrity
+Section: utils
+Priority: optional
+Maintainer: open-gaming-integrity contributors <alexanderjarnold@icloud.com>
+Build-Depends: debhelper-compat (= 13), clang, gcc, libbpf-dev, libelf-dev, libssl-dev, libtss2-dev, pkg-config, zlib1g-dev
+Standards-Version: 4.6.2
+Homepage: https://github.com/m1m1k4tz/open-gaming-integrity
+
+Package: open-gaming-integrity
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: Open Linux SUD acceleration, EpicGames/eac-ebpf broker and TPM2 attestation stack
+ Clean-room Linux x86-64 Syscall User Dispatch (SUD) fast-return runtime,
+ hardened systemd-activated eBPF process protection & TPM 2.0 attestation
+ daemon (sud-attestd), and host readiness / verification CLIs.
+
+Package: libogi-dev
+Section: libdevel
+Architecture: amd64
+Depends: open-gaming-integrity (= ${binary:Version}), libssl-dev, ${misc:Depends}
+Description: Development SDK and headers for open-gaming-integrity (MIT)
+ MIT-licensed C/C++17 headers, libogi_client, zero-libtss2 OpenSSL
+ libogi_verify, and pkg-config files for third-party anti-cheat vendors.

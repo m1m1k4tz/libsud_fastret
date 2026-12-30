@@ -77,7 +77,7 @@ PKGCONFIGDIR ?= $(LIBDIR)/pkgconfig
 SYSTEMDDIR ?= /usr/lib/systemd/system
 SYSUSERSDIR ?= /usr/lib/sysusers.d
 
-tools: build build/sud-attest-check build/sud-attest-verify build/libogi_client.a build/libogi_client.so.1 build/libogi_verify.a build/mock_vendor_ac build/test_attest_security build/ogi-client.pc build/ogi-verify.pc
+tools: build build/sud-attest-check build/sud-attest-verify build/libogi_client.a build/libogi_client.so.1 build/libogi_verify.a build/mock_vendor_ac build/mock_ac_server build/test_attest_security build/ogi-client.pc build/ogi-verify.pc
 
 build/libogi_client.a: src/ogi_client.c include/ogi_client.h include/sud_attest_ipc.h | build
 	$(CC) $(TOOL_CFLAGS) -fPIC -c src/ogi_client.c -o build/ogi_client.o
@@ -108,6 +108,9 @@ build/sud-attest-verify: tools/sud-attest-verify.c build/libogi_verify.a build/l
 build/mock_vendor_ac: examples/mock_vendor_ac.c build/libogi_client.a include/ogi_client.h third_party/eac-ebpf/Kernel/ProcessProtectionEvents.h | build
 	$(CC) $(TOOL_CFLAGS) examples/mock_vendor_ac.c build/libogi_client.a -o $@
 
+build/mock_ac_server: examples/mock_ac_server.c build/libogi_client.a build/libogi_verify.a include/ogi_client.h include/ogi_verify.h | build
+	$(CC) $(TOOL_CFLAGS) examples/mock_ac_server.c build/libogi_client.a build/libogi_verify.a -o $@ -lcrypto
+
 build/test_attest_security: tests/test_attest_security.c build/libogi_client.a build/libogi_verify.a include/ogi_client.h include/ogi_verify.h include/sud_posture.h third_party/eac-ebpf/Kernel/ProcessProtectionEvents.h | build
 	$(CC) $(TOOL_CFLAGS) tests/test_attest_security.c build/libogi_client.a build/libogi_verify.a -o $@ -lcrypto
 
@@ -127,7 +130,7 @@ install: all tools daemon
 	install -d "$(DESTDIR)$(INCLUDEDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(PKGCONFIGDIR)" \
 	           "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(SBINDIR)" \
 	           "$(DESTDIR)$(SYSTEMDDIR)" "$(DESTDIR)$(SYSUSERSDIR)"
-	install -m 0644 include/ogi_client.h include/ogi_verify.h include/sud_attest_ipc.h \
+	install -m 0644 include/ogi_client.h include/ogi_verify.h include/ogi.hpp include/sud_attest_ipc.h \
 	                include/sud_posture.h third_party/eac-ebpf/Kernel/ProcessProtectionEvents.h \
 	                "$(DESTDIR)$(INCLUDEDIR)/"
 	install -m 0644 build/libogi_client.a build/libogi_verify.a "$(DESTDIR)$(LIBDIR)/"

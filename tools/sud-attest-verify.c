@@ -129,11 +129,19 @@ static void print_json_result(const struct ogi_verify_result *res)
     printf("  \"tpm_clock\": %llu,\n", (unsigned long long)res->tpm_clock);
     printf("  \"reset_count\": %u,\n", res->reset_count);
     printf("  \"restart_count\": %u,\n", res->restart_count);
-    printf("  \"event_log\": { \"present\": %s, \"replayed\": %s, \"matches_pcrs\": %s, \"entries\": %u },\n",
+    printf("  \"event_log\": { \"present\": %s, \"replayed\": %s, \"matches_pcrs\": %s, \"entries\": %u, "
+           "\"secure_boot_seen\": %s, \"secure_boot_enabled\": %s, \"has_db\": %s, "
+           "\"cmdline_lockdown\": %s, \"cmdline_lsm_bpf\": %s, \"cmdline_iommu_strict\": %s },\n",
            res->event_log_present ? "true" : "false",
            res->event_log_replayed ? "true" : "false",
            res->event_log_matches_pcrs ? "true" : "false",
-           res->event_log_entries);
+           res->event_log_entries,
+           res->boot_claims.secure_boot_seen ? "true" : "false",
+           res->boot_claims.secure_boot_enabled ? "true" : "false",
+           res->boot_claims.has_db ? "true" : "false",
+           res->boot_claims.cmdline_lockdown ? "true" : "false",
+           res->boot_claims.cmdline_lsm_bpf ? "true" : "false",
+           res->boot_claims.cmdline_iommu_strict ? "true" : "false");
     printf("  \"ak_sha256\": \"");
     if (res->tpm2_signed) {
         print_hex(stdout, res->ak_sha256, 32);

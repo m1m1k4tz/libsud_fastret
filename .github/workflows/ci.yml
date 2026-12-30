@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  host-verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install toolchain & TPM2/BPF dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang lld cmake pkg-config patchelf strace \
+            libbpf-dev libelf-dev zlib1g-dev libssl-dev \
+            libtss2-dev swtpm swtpm-tools ccache
+
+      - name: Build & Run 7-Stage Host Verification (make verify)
+        run: |
+          make all tools daemon
+          make verify
+
+      - name: Run Host Attestation, swtpm MakeCredential/Quote & SDK Tests (make test-attest)
+        run: make test-attest
+
+      - name: Verify CMake Build & find_package(OGI) Install
+        run: |
+          cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cmake -j"$(nproc)"
+          cmake --install build-cmake --prefix /tmp/ogi-cmake-stage
+
+      - name: Verify C++17 Header Wrapper (include/ogi.hpp)
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -x c++ -Iinclude - -Lbuild -logi_client -logi_verify -lcrypto -o /tmp/test_ogi_hpp <<'EOF'
+          #include "ogi.hpp"
+          int main() {
+              std::vector<uint8_t> bad = {1, 2, 3, 4};
+              auto res = ogi::verify_quote(bad, std::nullopt, true);
+              return res.valid ? 1 : 0;
+          }
+          EOF
+          LD_LIBRARY_PATH=build /tmp/test_ogi_hpp
+
+      - name: Verify Go & Rust Backend Verifier Bindings
+        run: |
+          (cd bindings/go/ogiverify && go test -v ./...)
+          (cd bindings/rust/ogi-verify && cargo test --offline)
+
+      - name: Verify make install & Vendor Evaluation Report
+        run: |
+          make install DESTDIR=/tmp/ogi-stage
+          OGI_REPORT_ITERS=50000 make vendor-report

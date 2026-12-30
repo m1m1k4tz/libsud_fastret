@@ -180,8 +180,9 @@ struct event_subscriber {
 static volatile sig_atomic_t g_stop = 0;
 static bool g_no_bpf = false;
 static bool g_log_exec = false;
+static bool g_json_logs = false;
 static const char *g_tpm_tcti = NULL;
-static int g_max_per_uid = 4;
+static int g_max_per_uid = 8;
 static mode_t g_socket_mode = 0666;
 static struct tracked_target g_targets[PROTECTION_MAX_PROTECTED];
 static struct event_subscriber g_subs[MAX_SUBSCRIBERS];
@@ -325,6 +326,7 @@ static ESYS_CONTEXT *g_tpm_esys = NULL;
 static ESYS_TR g_tpm_primary = ESYS_TR_NONE;
 static ESYS_TR g_tpm_ak = ESYS_TR_NONE;
 static ESYS_TR g_tpm_ek = ESYS_TR_NONE;
+static bool    g_tpm_ek_persistent = false;
 static uint8_t g_tpm_ak_pub[65];
 static uint8_t g_tpm_ak_name[68];
 static size_t  g_tpm_ak_name_len = 0;
@@ -346,8 +348,13 @@ static void tpm2_shutdown(void)
 {
     if (g_tpm_esys) {
         if (g_tpm_ek != ESYS_TR_NONE) {
-            Esys_FlushContext(g_tpm_esys, g_tpm_ek);
+            if (g_tpm_ek_persistent) {
+                Esys_TR_Close(g_tpm_esys, &g_tpm_ek);
+            } else {
+                Esys_FlushContext(g_tpm_esys, g_tpm_ek);
+            }
             g_tpm_ek = ESYS_TR_NONE;
+            g_tpm_ek_persistent = false;
         }
         if (g_tpm_ak != ESYS_TR_NONE) {
             Esys_FlushContext(g_tpm_esys, g_tpm_ak);
@@ -515,7 +522,36 @@ static bool tpm2_ensure_ek(void)
         return true;
     }
 
-    /* Standard TCG EK Credential Profile RSA-2048 template (L-1) */
+    /* Fast path on bare-metal Intel PTT / AMD fTPM: reuse TCG persistent RSA EK 0x81010001 */
+    {
+        ESYS_TR persist_ek = ESYS_TR_NONE;
+        TSS2_RC prc = Esys_TR_FromTPMPublic(g_tpm_esys, 0x81010001U,
+                                            ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
+                                            &persist_ek);
+        if (prc == TSS2_RC_SUCCESS && persist_ek != ESYS_TR_NONE) {
+            TPM2B_PUBLIC *pub = NULL;
+            prc = Esys_ReadPublic(g_tpm_esys, persist_ek,
+                                  ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
+                                  &pub, NULL, NULL);
+            if (prc == TSS2_RC_SUCCESS && pub &&
+                pub->publicArea.type == TPM2_ALG_RSA &&
+                pub->publicArea.nameAlg == TPM2_ALG_SHA256) {
+                size_t off = 0;
+                if (Tss2_MU_TPM2B_PUBLIC_Marshal(pub, g_tpm_ek_pub, sizeof(g_tpm_ek_pub), &off) == TSS2_RC_SUCCESS &&
+                    off > 0) {
+                    Esys_Free(pub);
+                    g_tpm_ek = persist_ek;
+                    g_tpm_ek_persistent = true;
+                    g_tpm_ek_pub_len = off;
+                    return true;
+                }
+            }
+            Esys_Free(pub);
+            Esys_TR_Close(g_tpm_esys, &persist_ek);
+        }
+    }
+
+    /* Fallback: Standard TCG EK Credential Profile RSA-2048 template (L-1) */
     static const uint8_t tcg_ek_policy_sha256[32] = {
         0x83, 0x71, 0x97, 0x67, 0x44, 0x84, 0xb3, 0xf8,
         0x1a, 0x90, 0xcc, 0x8d, 0x46, 0xa5, 0xd7, 0x24,
@@ -568,18 +604,19 @@ static bool tpm2_ensure_ek(void)
         g_tpm_ek = ESYS_TR_NONE;
         return false;
     }
+    g_tpm_ek_persistent = false;
     g_tpm_ek_pub_len = off;
     return true;
 }
 
-static uint8_t *tpm2_read_ek_cert(size_t *out_len)
+static uint8_t *tpm2_read_nv_blob(uint32_t nv_index, size_t *out_len)
 {
     *out_len = 0;
     if (!g_tpm_esys) {
         return NULL;
     }
     ESYS_TR nv_handle = ESYS_TR_NONE;
-    TSS2_RC rc = Esys_TR_FromTPMPublic(g_tpm_esys, 0x01c00002U,
+    TSS2_RC rc = Esys_TR_FromTPMPublic(g_tpm_esys, nv_index,
                                        ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
                                        &nv_handle);
     if (rc != TSS2_RC_SUCCESS || nv_handle == ESYS_TR_NONE) {
@@ -623,6 +660,16 @@ static uint8_t *tpm2_read_ek_cert(size_t *out_len)
     Esys_TR_Close(g_tpm_esys, &nv_handle);
     *out_len = total;
     return buf;
+}
+
+static uint8_t *tpm2_read_ek_cert(size_t *out_len)
+{
+    /* Try standard RSA-2048 EK cert (0x01c00002), then ECC P-256 EK cert (0x01c0000a) */
+    uint8_t *cert = tpm2_read_nv_blob(0x01c00002U, out_len);
+    if (!cert) {
+        cert = tpm2_read_nv_blob(0x01c0000aU, out_len);
+    }
+    return cert;
 }
 
 static bool tpm2_build_ek_ak_blob(uint8_t **out_buf, size_t *out_len)
@@ -1027,12 +1074,21 @@ static int on_denial_event(void *ctx, void *data, size_t data_sz)
     }
     const struct DenialRecord *ev = (const struct DenialRecord *)data;
     g_denial_count++;
-    fprintf(stderr,
-            "[sud-attestd] DENIAL type=%s target_pid=%u source_pid=%u source_tid=%u "
-            "uid=%u mode=0x%x comm=%.*s map_id=%u inode=%llu\n",
-            denial_type_str(ev->Type), ev->TargetPid, ev->SourcePid, ev->SourceTid,
-            ev->SourceUid, ev->Mode, PROTECTION_COMM_LEN, ev->SourceComm,
-            ev->TargetMapId, ev->TargetInode);
+    if (g_json_logs) {
+        fprintf(stderr,
+                "{\"event\":\"denial\",\"type\":\"%s\",\"target_pid\":%u,\"source_pid\":%u,"
+                "\"source_tid\":%u,\"uid\":%u,\"mode\":%u,\"comm\":\"%.*s\",\"map_id\":%u,\"inode\":%llu}\n",
+                denial_type_str(ev->Type), ev->TargetPid, ev->SourcePid, ev->SourceTid,
+                ev->SourceUid, ev->Mode, PROTECTION_COMM_LEN, ev->SourceComm,
+                ev->TargetMapId, ev->TargetInode);
+    } else {
+        fprintf(stderr,
+                "[sud-attestd] DENIAL type=%s target_pid=%u source_pid=%u source_tid=%u "
+                "uid=%u mode=0x%x comm=%.*s map_id=%u inode=%llu\n",
+                denial_type_str(ev->Type), ev->TargetPid, ev->SourcePid, ev->SourceTid,
+                ev->SourceUid, ev->Mode, PROTECTION_COMM_LEN, ev->SourceComm,
+                ev->TargetMapId, ev->TargetInode);
+    }
     fflush(stderr);
     broadcast_event(SUD_EVENT_TYPE_DENIAL, SUD_ATTEST_FLAG_SUB_DENIALS,
                     ev->TargetPid, (uid_t)ev->SourceUid, data, data_sz);
@@ -1331,6 +1387,28 @@ static int find_slot_by_pid(uint32_t pid)
         }
     }
     return -1;
+}
+
+static int find_slot_by_cookie(uint64_t cookie)
+{
+    if (cookie == 0) {
+        return -1;
+    }
+    for (int i = 0; i < PROTECTION_MAX_PROTECTED; i++) {
+        if (g_targets[i].active && g_targets[i].cookie == cookie) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static uint64_t decode_cookie_nonce(const uint8_t nonce[32])
+{
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) {
+        v |= ((uint64_t)nonce[i]) << (i * 8);
+    }
+    return v;
 }
 
 static int count_slots_for_uid(uid_t uid)
@@ -1719,30 +1797,45 @@ static bool handle_client(int cfd)
             }
         }
     } else if (req.op == SUD_ATTEST_OP_UNREGISTER) {
-        bool pidfd_mode = ((req.flags & SUD_ATTEST_FLAG_PIDFD) != 0) || (passed_fd >= 0);
-        if (pidfd_mode) {
-            uint32_t resolved = 0;
-            if (passed_fd < 0 || !resolve_pidfd_tgid(passed_fd, &resolved)) {
-                target_pid = 0;
+        if ((req.flags & SUD_ATTEST_FLAG_BY_COOKIE) != 0) {
+            uint64_t c = decode_cookie_nonce(req.nonce);
+            int slot = find_slot_by_cookie(c);
+            if (!has_cred || c == 0) {
+                resp.status = SUD_ATTEST_STATUS_BAD_REQ;
+            } else if (slot < 0) {
+                resp.status = SUD_ATTEST_STATUS_OK;
+            } else if (caller_uid != 0 && g_targets[slot].owner_uid != caller_uid) {
+                resp.status = SUD_ATTEST_STATUS_DENIED;
             } else {
-                target_pid = resolved;
+                untrack_slot(slot);
+                resp.status = SUD_ATTEST_STATUS_OK;
             }
-        }
-        if (target_pid == 0 || !has_cred) {
-            resp.status = SUD_ATTEST_STATUS_BAD_REQ;
-        } else if (!caller_can_manage_pid(caller_uid, caller_pid, target_pid)) {
-            resp.status = SUD_ATTEST_STATUS_DENIED;
         } else {
-            int slot = find_slot_by_pid(target_pid);
-            if (slot >= 0) {
-                if (caller_uid != 0 && g_targets[slot].owner_uid != caller_uid) {
-                    resp.status = SUD_ATTEST_STATUS_DENIED;
+            bool pidfd_mode = ((req.flags & SUD_ATTEST_FLAG_PIDFD) != 0) || (passed_fd >= 0);
+            if (pidfd_mode) {
+                uint32_t resolved = 0;
+                if (passed_fd < 0 || !resolve_pidfd_tgid(passed_fd, &resolved)) {
+                    target_pid = 0;
                 } else {
-                    untrack_slot(slot);
+                    target_pid = resolved;
+                }
+            }
+            if (target_pid == 0 || !has_cred) {
+                resp.status = SUD_ATTEST_STATUS_BAD_REQ;
+            } else if (!caller_can_manage_pid(caller_uid, caller_pid, target_pid)) {
+                resp.status = SUD_ATTEST_STATUS_DENIED;
+            } else {
+                int slot = find_slot_by_pid(target_pid);
+                if (slot >= 0) {
+                    if (caller_uid != 0 && g_targets[slot].owner_uid != caller_uid) {
+                        resp.status = SUD_ATTEST_STATUS_DENIED;
+                    } else {
+                        untrack_slot(slot);
+                        resp.status = SUD_ATTEST_STATUS_OK;
+                    }
+                } else {
                     resp.status = SUD_ATTEST_STATUS_OK;
                 }
-            } else {
-                resp.status = SUD_ATTEST_STATUS_OK;
             }
         }
     } else if (req.op == SUD_ATTEST_OP_STATUS) {
@@ -1751,7 +1844,9 @@ static bool handle_client(int cfd)
 #ifdef HAVE_EAC_EBPF
         resp.ebpf_active = (g_skel != NULL) ? 1U : 0U;
 #endif
-        int slot = find_slot_by_pid(target_pid);
+        int slot = ((req.flags & SUD_ATTEST_FLAG_BY_COOKIE) != 0)
+                       ? find_slot_by_cookie(decode_cookie_nonce(req.nonce))
+                       : find_slot_by_pid(target_pid);
         if (slot >= 0 && (caller_uid == 0 || g_targets[slot].owner_uid == caller_uid)) {
             resp.cookie = g_targets[slot].cookie;
         }
@@ -1840,8 +1935,11 @@ static bool handle_client(int cfd)
             free(sbuf);
         }
     } else if (req.op == SUD_ATTEST_OP_LOCK_FILE) {
-        int slot = find_slot_by_pid(target_pid);
-        if (passed_fd < 0 || target_pid == 0 || !has_cred) {
+        bool by_cookie = (req.flags & SUD_ATTEST_FLAG_BY_COOKIE) != 0;
+        int slot = by_cookie
+                       ? find_slot_by_cookie(decode_cookie_nonce(req.nonce))
+                       : find_slot_by_pid(target_pid);
+        if (passed_fd < 0 || (!by_cookie && target_pid == 0) || !has_cred) {
             resp.status = SUD_ATTEST_STATUS_BAD_REQ;
         } else if (slot < 0) {
             resp.status = SUD_ATTEST_STATUS_BAD_REQ;
@@ -1863,39 +1961,57 @@ static bool handle_client(int cfd)
             mask = SUD_ATTEST_FLAG_SUB_DENIALS | SUD_ATTEST_FLAG_SUB_MAPPED |
                    SUD_ATTEST_FLAG_SUB_DROPS;
         }
-        int sub_idx = -1;
-        for (int i = 0; i < MAX_SUBSCRIBERS; i++) {
-            if (!g_subs[i].active) {
-                sub_idx = i;
-                break;
+        uint32_t sub_filter_pid = 0;
+        bool filter_ok = true;
+        if ((req.flags & SUD_ATTEST_FLAG_BY_COOKIE) != 0) {
+            int slot = find_slot_by_cookie(decode_cookie_nonce(req.nonce));
+            if (slot < 0) {
+                filter_ok = false;
+                resp.status = SUD_ATTEST_STATUS_BAD_REQ;
+            } else if (caller_uid != 0 && g_targets[slot].owner_uid != caller_uid) {
+                filter_ok = false;
+                resp.status = SUD_ATTEST_STATUS_DENIED;
+            } else {
+                sub_filter_pid = g_targets[slot].pid;
             }
+        } else if ((req.flags & SUD_ATTEST_FLAG_SUB_FILTER_PID) != 0) {
+            sub_filter_pid = req.pid;
         }
-        if (sub_idx < 0) {
-            resp.status = SUD_ATTEST_STATUS_LIMIT;
-        } else {
-            resp.status = SUD_ATTEST_STATUS_OK;
-#ifdef HAVE_EAC_EBPF
-            resp.ebpf_active = (g_skel != NULL) ? 1U : 0U;
-#endif
-            resp.denial_count = g_denial_count;
-            if (send_all(cfd, &resp, sizeof(resp))) {
-                int fl = fcntl(cfd, F_GETFL, 0);
-                if (fl >= 0) {
-                    (void)fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+
+        int sub_idx = -1;
+        if (filter_ok) {
+            for (int i = 0; i < MAX_SUBSCRIBERS; i++) {
+                if (!g_subs[i].active) {
+                    sub_idx = i;
+                    break;
                 }
-                g_subs[sub_idx].active = true;
-                g_subs[sub_idx].fd = cfd;
-                g_subs[sub_idx].mask = mask;
-                g_subs[sub_idx].uid = caller_uid;
-                g_subs[sub_idx].filter_pid =
-                    (req.flags & SUD_ATTEST_FLAG_SUB_FILTER_PID) ? req.pid : 0U;
+            }
+            if (sub_idx < 0) {
+                resp.status = SUD_ATTEST_STATUS_LIMIT;
+            } else {
+                resp.status = SUD_ATTEST_STATUS_OK;
+#ifdef HAVE_EAC_EBPF
+                resp.ebpf_active = (g_skel != NULL) ? 1U : 0U;
+#endif
+                resp.denial_count = g_denial_count;
+                if (send_all(cfd, &resp, sizeof(resp))) {
+                    int fl = fcntl(cfd, F_GETFL, 0);
+                    if (fl >= 0) {
+                        (void)fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+                    }
+                    g_subs[sub_idx].active = true;
+                    g_subs[sub_idx].fd = cfd;
+                    g_subs[sub_idx].mask = mask;
+                    g_subs[sub_idx].uid = caller_uid;
+                    g_subs[sub_idx].filter_pid = sub_filter_pid;
+                    if (passed_fd >= 0) close(passed_fd);
+                    if (peer_pidfd >= 0) close(peer_pidfd);
+                    return true; /* Keep cfd open for streaming */
+                }
                 if (passed_fd >= 0) close(passed_fd);
                 if (peer_pidfd >= 0) close(peer_pidfd);
-                return true; /* Keep cfd open for streaming */
+                return false;
             }
-            if (passed_fd >= 0) close(passed_fd);
-            if (peer_pidfd >= 0) close(peer_pidfd);
-            return false;
         }
     } else {
         resp.status = SUD_ATTEST_STATUS_BAD_REQ;
@@ -1906,6 +2022,37 @@ static bool handle_client(int cfd)
     if (passed_fd >= 0) close(passed_fd);
     if (peer_pidfd >= 0) close(peer_pidfd);
     return false;
+}
+
+/* Zero-dependency systemd Type=notify readiness signal over NOTIFY_SOCKET */
+static void sd_notify_state(const char *state)
+{
+    const char *nsock = getenv("NOTIFY_SOCKET");
+    if (!nsock || !nsock[0] || !state) {
+        return;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t nlen = strlen(nsock);
+    if (nlen >= sizeof(addr.sun_path)) {
+        return;
+    }
+    socklen_t addr_len;
+    if (nsock[0] == '@') {
+        addr.sun_path[0] = '\0';
+        memcpy(addr.sun_path + 1, nsock + 1, nlen - 1);
+        addr_len = (socklen_t)(__builtin_offsetof(struct sockaddr_un, sun_path) + nlen);
+    } else {
+        memcpy(addr.sun_path, nsock, nlen + 1);
+        addr_len = (socklen_t)(__builtin_offsetof(struct sockaddr_un, sun_path) + nlen + 1);
+    }
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd >= 0) {
+        (void)sendto(fd, state, strlen(state), MSG_NOSIGNAL,
+                     (const struct sockaddr *)&addr, addr_len);
+        close(fd);
+    }
 }
 
 int main(int argc, char **argv)
@@ -1924,6 +2071,8 @@ int main(int argc, char **argv)
             g_no_bpf = true;
         } else if (strcmp(argv[i], "--log-exec") == 0) {
             g_log_exec = true;
+        } else if (strcmp(argv[i], "--json-logs") == 0) {
+            g_json_logs = true;
         } else if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (strcmp(argv[i], "--tpm-tcti") == 0 && i + 1 < argc) {
@@ -1934,7 +2083,7 @@ int main(int argc, char **argv)
             g_socket_mode = (mode_t)strtoul(argv[++i], NULL, 8);
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             printf("Usage: %s [--systemd] [--socket <path>] [--tpm-tcti <conf>] "
-                   "[--max-per-uid <N>] [--socket-mode <octal>] [--no-bpf] [--log-exec]\n",
+                   "[--max-per-uid <N>] [--socket-mode <octal>] [--no-bpf] [--log-exec] [--json-logs]\n",
                    argv[0]);
             return 0;
         } else {
@@ -1965,22 +2114,31 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    fprintf(stderr,
-            "[sud-attestd] Listening on %s (pid=%d, posture=0x%02x, max_per_uid=%d, ebpf=%s, tpm=%s)\n",
-            sock_path, (int)getpid(), posture.posture_mask, g_max_per_uid,
+    sd_notify_state("READY=1\n");
+
+    if (g_json_logs) {
+        fprintf(stderr,
+                "{\"event\":\"startup\",\"socket\":\"%s\",\"pid\":%d,\"posture\":\"0x%03x\","
+                "\"max_per_uid\":%d}\n",
+                sock_path, (int)getpid(), posture.posture_mask, g_max_per_uid);
+    } else {
+        fprintf(stderr,
+                "[sud-attestd] Listening on %s (pid=%d, posture=0x%03x, max_per_uid=%d, ebpf=%s, tpm=%s)\n",
+                sock_path, (int)getpid(), posture.posture_mask, g_max_per_uid,
 #ifdef HAVE_EAC_EBPF
-            g_no_bpf ? "disabled(--no-bpf)" : "EpicGames/eac-ebpf"
+                g_no_bpf ? "disabled(--no-bpf)" : "EpicGames/eac-ebpf"
 #else
-            "compiled-without-bpf"
+                "compiled-without-bpf"
 #endif
-            ,
+                ,
 #ifdef HAVE_TPM2_TSS
-            (g_tpm_tcti && g_tpm_tcti[0]) ? g_tpm_tcti :
-                (access("/dev/tpmrm0", R_OK | W_OK) == 0 ? "device:/dev/tpmrm0" : "none(software-fallback)")
+                (g_tpm_tcti && g_tpm_tcti[0]) ? g_tpm_tcti :
+                    (access("/dev/tpmrm0", R_OK | W_OK) == 0 ? "device:/dev/tpmrm0" : "none(software-fallback)")
 #else
-            "compiled-without-tss2"
+                "compiled-without-tss2"
 #endif
-    );
+        );
+    }
     fflush(stderr);
 
     while (!g_stop) {

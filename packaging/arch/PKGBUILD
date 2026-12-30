@@ -1,0 +1,30 @@
+# Maintainer: open-gaming-integrity contributors
+pkgname=open-gaming-integrity
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Open Linux SUD fast-return runtime, EpicGames/eac-ebpf broker & TPM2 attestation SDK"
+arch=('x86_64')
+url="https://github.com/m1m1k4tz/open-gaming-integrity"
+license=('MIT' 'GPL-2.0-only')
+depends=('glibc' 'openssl' 'libbpf' 'tpm2-tss')
+makedepends=('gcc' 'clang' 'bpf' 'pkgconf')
+source=("git+${url}.git#tag=v${pkgver}")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/${pkgname}"
+  git submodule update --init --recursive
+}
+
+build() {
+  cd "${srcdir}/${pkgname}"
+  make all tools daemon
+}
+
+package() {
+  cd "${srcdir}/${pkgname}"
+  make install DESTDIR="${pkgdir}" PREFIX=/usr LIBDIR=/usr/lib \
+       SBINDIR=/usr/bin SYSTEMDDIR=/usr/lib/systemd/system \
+       SYSUSERSDIR=/usr/lib/sysusers.d
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

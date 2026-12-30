@@ -5,7 +5,7 @@ Requires=sud-attestd.socket
 After=sud-attestd.socket local-fs.target
 
 [Service]
-Type=simple
+Type=notify
 ExecStart=/usr/local/sbin/sud-attestd --systemd
 RuntimeDirectory=sud-attestd
 RuntimeDirectoryMode=0755

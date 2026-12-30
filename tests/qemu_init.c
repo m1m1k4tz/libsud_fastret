@@ -121,6 +121,17 @@ static int run_eac_ebpf_live_test(void)
                          mv_argv, mv_env);
     }
 
+    /* Full Client<->Backend E2E demo (ogi_session + MakeCredential/ActivateCredential + BoundQuote) */
+    {
+        char *srv_argv[] = {
+            "/mock_ac_server", "--socket", "/run/sud-attestd/attest.sock",
+            "--lock-file", "/libsud_fastret.so", NULL
+        };
+        char *srv_env[] = { "PATH=/bin:/usr/bin", NULL };
+        fails += run_cmd("LIVE mock_ac_server (ogi_session + MakeCredential/ActivateCredential + BoundQuote)",
+                         srv_argv, srv_env);
+    }
+
     /* Run DT_NEEDED target (ZERO LD_PRELOAD!) in Stage 1 + eac-ebpf protected mode */
     {
         unlink("/tmp/sud_ready_1");

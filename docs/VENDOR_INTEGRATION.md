@@ -64,21 +64,39 @@ Game launchers or Linux anti-cheat runtimes can invoke `sud-attest-check --json`
 
 ### B. Out-of-Process Broker IPC, MIT Client/Verifier SDKs & Packaging
 - Fixed-size ABI (`sud_attest_req == 48B`, `sud_attest_resp == 64B`, `sud_tpm_quote_bundle == 336B`, `sud_tpm_ek_ak_info == 32B`, `sud_event_hdr == 16B`, verified via `_Static_assert`).
-- **MIT-Licensed Vendor Client SDK (`libogi_client.a`, `libogi_client.so.1`, `ogi-client.pc`):**
-  - Zero-dependency C library (`ogi_abi_version`, `ogi_register`, `ogi_register_pidfd`, `ogi_unregister`, `ogi_unregister_pidfd`, `ogi_status`, `ogi_lock_file_fd`, `ogi_request_quote`, `ogi_get_ek_ak`, `ogi_activate_credential`, `ogi_subscribe`, `ogi_subscribe_pid`, `ogi_recv_event`) with a reference example in [`examples/mock_vendor_ac.c`](../examples/mock_vendor_ac.c) linking zero `libbpf`/`libtss2` libraries.
-  - **Steam `pressure-vessel` / Flatpak Container Safety:** `ogi_register_pidfd()` / `ogi_unregister_pidfd()` pass a `pidfd` over `SCM_RIGHTS`; `sud-attestd` resolves the true root-namespace TGID from `/proc/self/fdinfo/<pidfd>`.
-- **Hardware-Signed Bound-Claims `TPM2_Quote`, EK/AK `ActivateCredential` & Zero-`libtss2` Verifier Library (`libogi_verify.a`, `ogi-verify.pc`):**
-  - `sud-attestd` binds `SHA-256("OGI-QUOTE-V1" || server_nonce || le32(posture_mask) || le32(ebpf_active))` into `TPMS_ATTEST.extraData` (`SUD_QUOTE_FLAG_BOUND_CLAIMS`) and signs SHA-256 PCRs `0..7` with a TPM-resident restricted ECDSA-P256 AK (`Esys_Quote`). Tampering with `posture_mask`, `ebpf_active`, `nonce`, PCRs, or the signature fails verification.
-  - `SUD_ATTEST_OP_GET_EK_AK` + `SUD_ATTEST_OP_ACTIVATE_CRED` expose the TCG RSA-2048 EK public key, optional EK X.509 certificate (NV `0x01c00002`), AK public point/name, and hardware `Esys_ActivateCredential` so backends can chain AK trust to manufacturer EK CAs.
-  - `libogi_verify.a` (`include/ogi_verify.h`) and `tools/sud-attest-verify [--json]` link only OpenSSL `libcrypto` (zero `libtss2`) and include SHA-256 `TCG_PCR_EVENT2` (`Spec ID Event03`) PCR 0–7 event log replay verification.
-- **Daemon & Packaging Hardening (`daemon/attestd.c`, `make install`, `make vendor-report`):**
-  - `SO_PEERCRED` + race-free `SO_PEERPIDFD`, `SYS_getrandom` CSPRNG cookies, per-UID quotas (`--max-per-uid`), `SCM_RIGHTS` FD-based `DenyTags` (`-ETXTBSY`), UID/PID-isolated subscriber streaming (preventing cross-user `ExecEvents`/`DenialRecord` leaks), `SUD_EVENT_TYPE_DROPS` ring-buffer overflow telemetry, and `pidfd`-driven automatic eBPF unload on exit.
-  - `daemon/sud-attestd.socket` ships hardened (`SocketGroup=ogi`, `SocketMode=0660`, `daemon/sysusers-ogi.conf`), `make install` installs headers, `libogi_client.so.1`, `libogi_verify.a`, `pkg-config` files, and systemd units, and `make vendor-report` generates `build/vendor-report.{json,md}`.
+- **MIT-Licensed Vendor Client SDK (`libogi_client.a`, `libogi_client.so.1`, `ogi-client.pc`, C++17 `include/ogi.hpp`):**
+  - High-level ergonomic handle `ogi_session_t` (`ogi_session_open`, `ogi_session_lock_path`, `ogi_session_quote`, `ogi_session_poll_event`, `ogi_session_close`) plus low-level C API (`ogi_abi_version`, `ogi_register`, `ogi_register_pidfd`, `ogi_unregister_cookie`, `ogi_status_cookie`, `ogi_lock_file_cookie`, `ogi_subscribe_cookie`, `ogi_request_quote`, `ogi_get_ek_ak`, `ogi_activate_credential`).
+  - **Steam `pressure-vessel` / Flatpak Container Safety:** `ogi_session_open()` / `ogi_register_pidfd()` pass a `pidfd` over `SCM_RIGHTS`; `sud-attestd` resolves the true root-namespace TGID from `/proc/self/fdinfo/<pidfd>` and all subsequent calls (`LOCK_FILE`, `STATUS`, `SUBSCRIBE`, `UNREGISTER`) key off the returned CSPRNG `cookie` (`SUD_ATTEST_FLAG_BY_COOKIE`), completely eliminating container PID translation bugs.
+- **Complete Zero-`libtss2` Backend Trust Chain (`libogi_verify.a`, `ogi-verify.pc`, Go & Rust bindings under `bindings/`):**
+  - `ogi_parse_ek_ak_blob()` + `ogi_verify_ek_cert()` (X.509 CA chain + RSA modulus binding) + `ogi_make_credential()` (pure OpenSSL TPM 2.0 Part 1 KDFa + RSA-2048 OAEP `"IDENTITY\0"` + AES-128-CFB + outerHMAC) pair directly with `ogi_activate_credential()` to prove AK residency inside genuine hardware silicon.
+  - `sud-attestd` reuses persistent bare-metal TCG EK handle `0x81010001` when present, reads EK certs from NV `0x01c00002` (RSA) or `0x01c0000a` (ECC), and binds `SHA-256("OGI-QUOTE-V1" || server_nonce || le32(posture_mask) || le32(ebpf_active))` into `TPMS_ATTEST.extraData` (`SUD_QUOTE_FLAG_BOUND_CLAIMS`).
+  - `ogi_verify_quote_bundle()` and `ogi_replay_tcg_event_log_ex()` verify signatures, bound claims, SHA-256 `TCG_PCR_EVENT2` PCR 0–7 replay, and extract semantic Secure Boot + Linux kernel command-line (`lockdown=`, `lsm=`, `iommu.passthrough=0`, `module.sig_enforce=1`) boot claims.
+  - See [`examples/mock_ac_server.c`](../examples/mock_ac_server.c) for the complete 1-command **EK → `ogi_make_credential` → `ogi_activate_credential` → Bound `TPM2_Quote` → `ogi_verify_quote_bundle`** reference flow.
+- **Daemon, `systemd` & Distro Packaging (`daemon/attestd.c`, `CMakeLists.txt`, `packaging/`):**
+  - Zero-dependency `Type=notify` (`NOTIFY_SOCKET` `READY=1`), `--json-logs` structured telemetry, default `--max-per-uid 8` (for multi-process Proton + `wineserver` sessions), `SocketGroup=ogi` / `SocketMode=0660`, `make install`, CMake `find_package(OGI)`, and distro templates for Fedora/Bazzite (`.spec`), Arch/CachyOS (`PKGBUILD`), and Ubuntu/Debian (`debian/`).
 
 ---
 
-## 5. Remaining Steps for Production Anti-Cheat Deployment
+## 5. Proton, `wineserver` & Steam `pressure-vessel` Operational Cookbook
 
-1. **Manufacturer EK CA Trust Store on Backend:** Verify the X.509 EK certificate returned by `ogi_get_ek_ak()` against your backend's trusted TPM manufacturer root/intermediate CA bundle (Intel/AMD/Infineon/Nuvoton/STMicroelectronics) and issue a `TPM2_MakeCredential` challenge verified via `ogi_activate_credential()`.
-2. **Vendor/Distro-Signed Native Packaging (No Local `LD_PRELOAD`/`patchelf`):** Ship runtime libraries inside signed Steam Runtime / Proton / distro packages verified with `fs-verity` or IMA and audited via `eac-ebpf`'s `MappedFileEvents`.
+1. **Expose the Daemon Socket to Steam `pressure-vessel` / Flatpak:**
+   - Ensure the user is a member of the `ogi` group (`sudo usermod -aG ogi "$USER"`).
+   - In Steam launch options / Flatpak overrides, bind-mount `/run/sud-attestd/attest.sock` read-write (e.g., `PRESSURE_VESSEL_FILESYSTEMS_RW=/run/sud-attestd/attest.sock` or `flatpak override --filesystem=/run/sud-attestd/attest.sock`).
+   - Always use `ogi_session_open()` (with `pidfd_open`) or `ogi_register_pidfd()` + `*_cookie()` APIs so container-local PIDs never leak into root-namespace eBPF maps.
+2. **Cooperating Cleanly with `wineserver`:**
+   - Wine's `wineserver` (`server/ptrace.c`) uses `process_vm_readv`/`process_vm_writev`/`ptrace` during Windows process creation and cross-process handle operations.
+   - Register the protected game PID **after** Wine process startup completes (inside your native Linux runtime init or game entry point), and also register the session's `wineserver` PID (default `--max-per-uid 8` leaves ample slots) so external cheats cannot hijack Wine handle tables via `wineserver` memory tampering.
+3. **Race-Free `MappedFileRecord` & `DenyTags` Verification Pattern:**
+   - When your subscriber receives a `MappedFileRecord` (or before loading a game/AC binary), avoid TOCTOU path races by:
+     1. Opening the file once (`int fd = open(path, O_RDONLY | O_CLOEXEC)`).
+     2. Verifying `fstat(fd, &st)` matches `(ev->Device, ev->Inode)`.
+     3. Locking the open descriptor immediately via `ogi_session_lock_fd(sess, fd)` (`-ETXTBSY` blocks any concurrent writer).
+     4. Computing SHA-256 or reading the kernel-verified `fs-verity` digest (`FS_IOC_MEASURE_VERITY`) over that same locked `fd`.
+
+---
+
+## 6. Remaining Steps for Production Anti-Cheat Deployment
+
+1. **Pin TPM Manufacturer EK CA Roots on Your Backend:** Pass your trusted TPM manufacturer CA bundle (Intel/AMD/Infineon/Nuvoton/STMicroelectronics) to `ogi_verify_ek_cert()` before issuing `ogi_make_credential()`.
+2. **Vendor/Distro-Signed Native Packaging (No Local `LD_PRELOAD`/`patchelf`):** Ship runtime libraries inside signed Steam Runtime / Proton / distro packages verified with `fs-verity` or IMA.
 3. **Server-Side Authority:** Combine kernel-level `eac-ebpf` protection + hardware `TPM2_Quote` attestation with server-side gameplay validation and behavioral/statistical anomaly detection.
