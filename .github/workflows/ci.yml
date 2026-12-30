@@ -99,3 +99,87 @@ jobs:
           name: open-gaming-integrity-packages
           path: dist/*
 
+  package-fedora:
+    runs-on: ubuntu-24.04
+    needs: host-verify
+    container:
+      image: fedora:latest
+    steps:
+      - name: Install Fedora RPM build toolchain
+        run: |
+          dnf -y install \
+            git tar rpm-build rpmdevtools \
+            gcc clang make bpftool pkgconf-pkg-config \
+            libbpf-devel elfutils-libelf-devel openssl-devel \
+            tpm2-tss-devel systemd-rpm-macros
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build Fedora RPMs (rpmbuild)
+        run: |
+          VERSION="$(awk '/^Version:/ {print $2}' packaging/fedora/open-gaming-integrity.spec)"
+          rpmdev-setuptree
+          tar \
+            --exclude='./.git' \
+            --exclude='./dist' \
+            --transform="s,^\.,open-gaming-integrity-${VERSION}," \
+            -czf "${HOME}/rpmbuild/SOURCES/open-gaming-integrity-${VERSION}.tar.gz" \
+            .
+          cp packaging/fedora/open-gaming-integrity.spec "${HOME}/rpmbuild/SPECS/"
+          rpmbuild -ba "${HOME}/rpmbuild/SPECS/open-gaming-integrity.spec"
+          mkdir -p dist
+          find "${HOME}/rpmbuild/RPMS" "${HOME}/rpmbuild/SRPMS" -name '*.rpm' -exec cp {} dist/ \;
+          ls -lh dist/
+          for rpm in dist/*.rpm; do
+            echo "=== Contents of $rpm ==="
+            rpm -qlp "$rpm"
+          done
+
+      - name: Upload Fedora RPM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-gaming-integrity-fedora-rpm
+          path: dist/*.rpm
+
+  package-arch:
+    runs-on: ubuntu-24.04
+    needs: host-verify
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install Arch build toolchain
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git gcc clang bpf pkgconf openssl libbpf tpm2-tss
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build Arch package (makepkg)
+        run: |
+          useradd -m builder
+          WORK=/tmp/arch-pkg
+          mkdir -p "${WORK}/src"
+          cp packaging/arch/PKGBUILD "${WORK}/PKGBUILD"
+          cp -a . "${WORK}/src/open-gaming-integrity"
+          chown -R builder:builder "${WORK}"
+          # Build from the checked-out commit (skip fetching remote #tag)
+          su -s /bin/bash builder -c "cd '${WORK}' && makepkg -f --noextract --skipinteg --nodeps"
+          mkdir -p dist
+          cp "${WORK}"/*.pkg.tar.* dist/
+          ls -lh dist/
+          for pkg in dist/*.pkg.tar.*; do
+            echo "=== Contents of $pkg ==="
+            tar -tf "$pkg"
+          done
+
+      - name: Upload Arch package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-gaming-integrity-arch-pkg
+          path: dist/*.pkg.tar.*
+
+
