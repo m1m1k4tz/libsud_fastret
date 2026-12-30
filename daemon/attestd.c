@@ -188,10 +188,10 @@ static struct tracked_target g_targets[PROTECTION_MAX_PROTECTED];
 static struct event_subscriber g_subs[MAX_SUBSCRIBERS];
 static int g_active_count = 0;
 static uint32_t g_denial_count = 0;
-static uint32_t g_event_seq = 1;
 static uint64_t g_cookie_seq = 1;
 
 #ifdef HAVE_EAC_EBPF
+static uint32_t g_event_seq = 1;
 static uint32_t g_mapped_file_count = 0;
 static uint64_t g_last_exec_drops = 0;
 static uint64_t g_last_mapped_drops = 0;
@@ -237,6 +237,7 @@ static void drop_subscriber(int idx)
     g_subs[idx].filter_pid = 0;
 }
 
+#ifdef HAVE_EAC_EBPF
 static bool uid_owns_target_pid(uid_t uid, uint32_t pid)
 {
     if (pid == 0) {
@@ -316,6 +317,7 @@ static void broadcast_event(uint16_t ev_type, uint32_t required_flag,
         }
     }
 }
+#endif /* HAVE_EAC_EBPF */
 
 /* =========================================================================
  * Hardware TPM2_Quote (ECDSA P-256 AK) + TCG Event Log Attestation

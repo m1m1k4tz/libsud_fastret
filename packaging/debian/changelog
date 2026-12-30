@@ -1,0 +1,6 @@
+open-gaming-integrity (1.0.0-1) unstable; urgency=medium
+
+  * Initial Debian packaging for open-gaming-integrity (SUD fast-return
+    runtime, sud-attestd daemon, and MIT vendor SDKs).
+
+ -- open-gaming-integrity contributors <alexanderjarnold@icloud.com>  Tue, 29 Dec 2026 19:50:00 -0800

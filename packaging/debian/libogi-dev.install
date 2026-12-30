@@ -1,0 +1,6 @@
+usr/include/ogi/*
+usr/lib/*/libogi_client.so
+usr/lib/*/libogi_client.a
+usr/lib/*/libogi_verify.a
+usr/lib/*/pkgconfig/ogi-client.pc
+usr/lib/*/pkgconfig/ogi-verify.pc

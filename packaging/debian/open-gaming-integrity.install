@@ -1,0 +1,8 @@
+usr/bin/sud-attest-check
+usr/bin/sud-attest-verify
+usr/sbin/sud-attestd
+usr/lib/*/libsud_fastret.so
+usr/lib/*/libogi_client.so.1
+usr/lib/systemd/system/sud-attestd.service
+usr/lib/systemd/system/sud-attestd.socket
+usr/lib/sysusers.d/ogi.conf

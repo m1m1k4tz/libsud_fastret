@@ -57,3 +57,45 @@ jobs:
         run: |
           make install DESTDIR=/tmp/ogi-stage
           OGI_REPORT_ITERS=50000 make vendor-report
+
+  package-deb:
+    runs-on: ubuntu-24.04
+    needs: host-verify
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install packaging & build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential debhelper dpkg-dev clang pkg-config \
+            libbpf-dev libelf-dev zlib1g-dev libssl-dev libtss2-dev
+
+      - name: Build Debian packages (.deb)
+        run: |
+          rm -rf debian
+          cp -r packaging/debian debian
+          chmod +x debian/rules
+          dpkg-buildpackage -us -uc -b
+          mkdir -p dist
+          mv ../open-gaming-integrity_*.deb ../libogi-dev_*.deb dist/
+          ls -lh dist/
+          for pkg in dist/*.deb; do
+            echo "=== Contents of $pkg ==="
+            dpkg-deb -c "$pkg"
+          done
+
+      - name: Build portable tarball
+        run: |
+          make install DESTDIR=/tmp/ogi-dist PREFIX=/usr
+          tar -C /tmp/ogi-dist -czf dist/open-gaming-integrity-linux-x86_64.tar.gz .
+          ls -lh dist/
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-gaming-integrity-packages
+          path: dist/*
+
