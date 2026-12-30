@@ -24,6 +24,7 @@
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
+#include <openssl/x509v3.h>
 
 #define TPM2_GENERATED_VALUE          0xFF544347U
 #define TPM2_ST_ATTEST_QUOTE          0x8018U
@@ -33,7 +34,12 @@
 #define TPM2_ALG_NULL_ID              0x0010U
 #define TPM2_ALG_CFB_ID               0x0043U
 
+/* TCG EK Credential Profile required/forbidden TPMA_OBJECT flags */
+#define TPM2_EK_REQUIRED_ATTRS        0x000300B2U
+#define TPM2_ATTR_SIGN_ENCRYPT        0x00040000U
+
 #define EV_NO_ACTION                  0x00000003U
+#define EV_SEPARATOR                  0x00000004U
 #define EV_EVENT_TAG                  0x00000006U
 #define EV_IPL                        0x0000000DU
 #define EV_EFI_VARIABLE_DRIVER_CONFIG 0x80000001U
@@ -188,8 +194,8 @@ static EVP_PKEY *parse_tpm2b_public_rsa_ek(const uint8_t *buf, size_t len,
     }
     size_t off = 0;
     uint16_t pub_size = rd_be16(buf + off); off += 2;
-    if (2U + (size_t)pub_size > len) {
-        set_err(err_out, err_cap, "EK TPM2B_PUBLIC truncated");
+    if (2U + (size_t)pub_size != len) {
+        set_err(err_out, err_cap, "EK TPM2B_PUBLIC size mismatch or trailing bytes");
         return NULL;
     }
     size_t end = 2U + (size_t)pub_size;
@@ -200,7 +206,12 @@ static EVP_PKEY *parse_tpm2b_public_rsa_ek(const uint8_t *buf, size_t len,
     }
     uint16_t type = rd_be16(buf + off); off += 2;
     uint16_t name_alg = rd_be16(buf + off); off += 2;
-    off += 4; /* objectAttributes */
+    uint32_t obj_attrs = rd_be32(buf + off); off += 4;
+    if ((obj_attrs & TPM2_EK_REQUIRED_ATTRS) != TPM2_EK_REQUIRED_ATTRS ||
+        (obj_attrs & TPM2_ATTR_SIGN_ENCRYPT) != 0) {
+        set_err(err_out, err_cap, "EK TPMT_PUBLIC objectAttributes fail TCG EK profile");
+        return NULL;
+    }
     uint16_t auth_len = rd_be16(buf + off); off += 2;
     if (off + auth_len > end) {
         set_err(err_out, err_cap, "EK authPolicy truncated");
@@ -236,6 +247,9 @@ static EVP_PKEY *parse_tpm2b_public_rsa_ek(const uint8_t *buf, size_t len,
     }
     if (exponent == 0) {
         exponent = 65537U;
+    } else if (exponent < 3U || (exponent & 1U) == 0) {
+        set_err(err_out, err_cap, "Invalid EK RSA public exponent");
+        return NULL;
     }
 
     if (off + 2 > end) {
@@ -243,8 +257,8 @@ static EVP_PKEY *parse_tpm2b_public_rsa_ek(const uint8_t *buf, size_t len,
         return NULL;
     }
     uint16_t mod_len = rd_be16(buf + off); off += 2;
-    if (mod_len != 256 || off + mod_len > end) {
-        set_err(err_out, err_cap, "EK RSA modulus invalid/truncated");
+    if (mod_len != 256 || off + mod_len != end) {
+        set_err(err_out, err_cap, "EK RSA modulus invalid/truncated or trailing data");
         return NULL;
     }
     const uint8_t *mod = buf + off;
@@ -456,8 +470,8 @@ int ogi_verify_ek_cert(const uint8_t *ek_cert_der, size_t ek_cert_len,
                        const char *ca_pem_buf, size_t ca_pem_len,
                        char *err_out, size_t err_cap)
 {
-    if (!ek_cert_der || ek_cert_len == 0) {
-        set_err(err_out, err_cap, "Empty EK certificate");
+    if (!ek_cert_der || ek_cert_len == 0 || ek_cert_len > SUD_EK_AK_MAX_BYTES) {
+        set_err(err_out, err_cap, "Empty or oversized EK certificate");
         return -1;
     }
     if (!ca_pem_path && (!ca_pem_buf || ca_pem_len == 0)) {
@@ -472,8 +486,12 @@ int ogi_verify_ek_cert(const uint8_t *ek_cert_der, size_t ek_cert_len,
     X509_STORE_CTX *sctx = NULL;
     EVP_PKEY *ek_pkey = NULL;
 
-    if (!cert) {
-        set_err(err_out, err_cap, "Failed to parse DER X.509 EK certificate");
+    if (!cert || p != ek_cert_der + ek_cert_len) {
+        set_err(err_out, err_cap, "Failed to parse DER X.509 EK certificate (or trailing bytes)");
+        goto done;
+    }
+    if (X509_check_ca(cert) > 0) {
+        set_err(err_out, err_cap, "EK certificate must be a leaf certificate (CA:TRUE rejected)");
         goto done;
     }
 
@@ -599,19 +617,20 @@ static bool parse_tpms_attest(const uint8_t *buf, size_t len, struct parsed_tpms
 
     if (off + 4 > len) return false;
     uint32_t sel_count = rd_be32(buf + off); off += 4;
-    if (sel_count == 0 || sel_count > 16) return false;
+    if (sel_count != 1) return false;
 
-    for (uint32_t i = 0; i < sel_count; i++) {
-        if (off + 3 > len) return false;
-        uint16_t halg = rd_be16(buf + off); off += 2;
-        uint8_t sz = buf[off++];
-        if (sz == 0 || sz > 4 || off + sz > len) return false;
-        if (i == 0) {
-            out->pcr_hash_alg = halg;
-            out->pcr_select_mask = buf[off];
+    if (off + 3 > len) return false;
+    uint16_t halg = rd_be16(buf + off); off += 2;
+    uint8_t sz = buf[off++];
+    if (sz == 0 || sz > 4 || off + sz > len) return false;
+    out->pcr_hash_alg = halg;
+    out->pcr_select_mask = buf[off];
+    for (uint8_t b = 1; b < sz; b++) {
+        if (buf[off + b] != 0) {
+            return false; /* Reject quotes selecting PCRs >= 8 not carried in v1 bundle */
         }
-        off += sz;
     }
+    off += sz;
 
     if (off + 2 > len) return false;
     out->pcr_digest_len = rd_be16(buf + off); off += 2;
@@ -702,38 +721,86 @@ static bool utf16le_equals_ascii(const uint8_t *u16, size_t char_count, const ch
     return true;
 }
 
+/* EFI_GLOBAL_VARIABLE = 8be4df61-93ca-11d2-aa0d-00e098032b8c */
+static const uint8_t EFI_GLOBAL_VAR_GUID[16] = {
+    0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11,
+    0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c
+};
+
+/* EFI_IMAGE_SECURITY_DATABASE_GUID = d719b2cb-3d3a-4596-a3bc-dad00e67656f */
+static const uint8_t EFI_SECURITY_DB_GUID[16] = {
+    0xcb, 0xb2, 0x19, 0xd7, 0x3a, 0x3d, 0x96, 0x45,
+    0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f
+};
+
+static bool lsm_list_contains_exact(const char *val, size_t val_len, const char *target)
+{
+    size_t tlen = strlen(target);
+    size_t i = 0;
+    while (i < val_len) {
+        size_t start = i;
+        while (i < val_len && val[i] != ',') {
+            i++;
+        }
+        size_t seg_len = i - start;
+        if (seg_len == tlen && memcmp(val + start, target, tlen) == 0) {
+            return true;
+        }
+        if (i < val_len && val[i] == ',') {
+            i++;
+        }
+    }
+    return false;
+}
+
 static void extract_tcg_event_claims(uint32_t pcr_idx, uint32_t ev_type,
+                                     bool pcr7_separator_seen,
                                      const uint8_t *ev_data, uint32_t ev_sz,
                                      struct ogi_tcg_boot_claims *claims)
 {
-    if (!claims || !ev_data || ev_sz == 0) {
+    if (!claims || !ev_data || ev_sz == 0 || pcr_idx >= SUD_QUOTE_MAX_PCRS) {
         return;
     }
 
-    /* UEFI_VARIABLE_DATA on PCR 7: GUID(16) + UnicodeNameLength(8) + VariableDataLength(8) + Name + Data */
-    if (pcr_idx == 7 && ev_type == EV_EFI_VARIABLE_DRIVER_CONFIG && ev_sz >= 32) {
+    /*
+     * UEFI_VARIABLE_DATA on PCR 7 BEFORE EV_SEPARATOR:
+     *   GUID(16) + UnicodeNameLength(8) + VariableDataLength(8) + Name + Data
+     */
+    if (pcr_idx == 7 && !pcr7_separator_seen &&
+        ev_type == EV_EFI_VARIABLE_DRIVER_CONFIG && ev_sz >= 32) {
         uint64_t name_chars = rd_le64(ev_data + 16);
         uint64_t data_len   = rd_le64(ev_data + 24);
         if (name_chars > 0 && name_chars <= 64 && data_len <= ev_sz) {
             size_t name_bytes = (size_t)name_chars * 2U;
             if (32U + name_bytes + (size_t)data_len <= ev_sz) {
+                const uint8_t *guid  = ev_data;
                 const uint8_t *uname = ev_data + 32;
                 const uint8_t *vdata = uname + name_bytes;
-                if (utf16le_equals_ascii(uname, (size_t)name_chars, "SecureBoot") && data_len >= 1) {
+                bool is_global = (memcmp(guid, EFI_GLOBAL_VAR_GUID, 16) == 0);
+                bool is_secdb  = (memcmp(guid, EFI_SECURITY_DB_GUID, 16) == 0);
+                if (is_global && utf16le_equals_ascii(uname, (size_t)name_chars, "SecureBoot") &&
+                    data_len == 1) {
                     claims->secure_boot_seen = true;
                     claims->secure_boot_enabled = (vdata[0] == 1);
-                } else if (utf16le_equals_ascii(uname, (size_t)name_chars, "PK") && data_len > 0) {
+                } else if (is_global && utf16le_equals_ascii(uname, (size_t)name_chars, "PK") &&
+                           data_len > 0) {
                     claims->has_pk = true;
-                } else if (utf16le_equals_ascii(uname, (size_t)name_chars, "db") && data_len > 0) {
+                } else if (is_secdb && utf16le_equals_ascii(uname, (size_t)name_chars, "db") &&
+                           data_len > 0) {
                     claims->has_db = true;
-                } else if (utf16le_equals_ascii(uname, (size_t)name_chars, "dbx") && data_len > 0) {
+                } else if (is_secdb && utf16le_equals_ascii(uname, (size_t)name_chars, "dbx") &&
+                           data_len > 0) {
                     claims->has_dbx = true;
                 }
             }
         }
     }
 
-    /* GRUB / systemd-boot kernel command-line measurements (EV_IPL / EV_EVENT_TAG) */
+    /*
+     * Kernel command-line measurements (EV_IPL / EV_EVENT_TAG) on a quoted PCR (< 8).
+     * Parse whitespace-delimited tokens using Linux's last-parameter-wins semantics
+     * so `lockdown=integrity lockdown=none` or `lsm=notbpf` cannot spoof claims.
+     */
     if ((ev_type == EV_IPL || ev_type == EV_EVENT_TAG) && ev_sz > 0) {
         char tmp[512];
         size_t copy_len = ev_sz < sizeof(tmp) - 1 ? ev_sz : sizeof(tmp) - 1;
@@ -747,31 +814,76 @@ static void extract_tcg_event_claims(uint32_t pcr_idx, uint32_t ev_type,
             }
         }
         tmp[out_i] = '\0';
-        if (strstr(tmp, "lockdown=") || strstr(tmp, "lsm=") ||
-            strstr(tmp, "iommu") || strstr(tmp, "root=") ||
-            strstr(tmp, "grub_kernel_cmdline")) {
+
+        bool looks_like_cmdline = false;
+        bool lockdown_ok = false;
+        bool iommu_strict = false;
+        bool lsm_bpf = false;
+        bool sig_enforce = false;
+
+        size_t pos = 0;
+        while (pos < out_i) {
+            while (pos < out_i && (tmp[pos] == ' ' || tmp[pos] == '\t')) {
+                pos++;
+            }
+            size_t start = pos;
+            while (pos < out_i && tmp[pos] != ' ' && tmp[pos] != '\t') {
+                pos++;
+            }
+            size_t tok_len = pos - start;
+            if (tok_len == 0) {
+                continue;
+            }
+            const char *tok = tmp + start;
+
+            if (tok_len == 19 && memcmp(tok, "grub_kernel_cmdline", 19) == 0) {
+                looks_like_cmdline = true;
+            } else if (tok_len > 5 && memcmp(tok, "root=", 5) == 0) {
+                looks_like_cmdline = true;
+            } else if (tok_len > 9 && memcmp(tok, "lockdown=", 9) == 0) {
+                looks_like_cmdline = true;
+                size_t vlen = tok_len - 9;
+                lockdown_ok = ((vlen == 9 && memcmp(tok + 9, "integrity", 9) == 0) ||
+                               (vlen == 15 && memcmp(tok + 9, "confidentiality", 15) == 0));
+            } else if (tok_len > 18 && memcmp(tok, "iommu.passthrough=", 18) == 0) {
+                looks_like_cmdline = true;
+                iommu_strict = (tok_len == 19 && tok[18] == '0');
+            } else if (tok_len > 4 && memcmp(tok, "lsm=", 4) == 0) {
+                looks_like_cmdline = true;
+                lsm_bpf = lsm_list_contains_exact(tok + 4, tok_len - 4, "bpf");
+            } else if (tok_len > 19 && memcmp(tok, "module.sig_enforce=", 19) == 0) {
+                looks_like_cmdline = true;
+                sig_enforce = (tok_len == 20 && (tok[19] == '1' || tok[19] == 'Y' || tok[19] == 'y'));
+            } else if (tok_len == 18 && memcmp(tok, "module.sig_enforce", 18) == 0) {
+                looks_like_cmdline = true;
+                sig_enforce = true;
+            }
+        }
+
+        if (looks_like_cmdline) {
             claims->cmdline_seen = true;
             snprintf(claims->cmdline, sizeof(claims->cmdline), "%.*s",
                      (int)(sizeof(claims->cmdline) - 1), tmp);
-            if (strstr(tmp, "lockdown=integrity") || strstr(tmp, "lockdown=confidentiality")) {
-                claims->cmdline_lockdown = true;
-            }
-            if (strstr(tmp, "iommu.passthrough=0")) {
-                claims->cmdline_iommu_strict = true;
-            }
-            const char *lsm = strstr(tmp, "lsm=");
-            if (lsm) {
-                const char *sp = strchr(lsm, ' ');
-                const char *bpf = strstr(lsm, "bpf");
-                if (bpf && (!sp || bpf < sp)) {
-                    claims->cmdline_lsm_bpf = true;
-                }
-            }
-            if (strstr(tmp, "module.sig_enforce=1")) {
-                claims->cmdline_sig_enforce = true;
-            }
+            claims->cmdline_lockdown     = lockdown_ok;
+            claims->cmdline_iommu_strict = iommu_strict;
+            claims->cmdline_lsm_bpf      = lsm_bpf;
+            claims->cmdline_sig_enforce  = sig_enforce;
         }
     }
+}
+
+static bool sha256_matches_buf(EVP_MD_CTX *mctx, const uint8_t *data, size_t len,
+                               const uint8_t expected_dig[32])
+{
+    uint8_t calc[32];
+    unsigned int dlen = 0;
+    if (EVP_DigestInit_ex(mctx, EVP_sha256(), NULL) != 1 ||
+        (len > 0 && EVP_DigestUpdate(mctx, data, len) != 1) ||
+        EVP_DigestFinal_ex(mctx, calc, &dlen) != 1 ||
+        dlen != 32) {
+        return false;
+    }
+    return CRYPTO_memcmp(calc, expected_dig, 32) == 0;
 }
 
 int ogi_replay_tcg_event_log_ex(const uint8_t *log, size_t log_len,
@@ -802,6 +914,7 @@ int ogi_replay_tcg_event_log_ex(const uint8_t *log, size_t log_len,
 
     size_t off = 32U + (size_t)first_sz;
     uint32_t entries = 0;
+    bool pcr7_separator_seen = false;
 
     EVP_MD_CTX *mctx = EVP_MD_CTX_new();
     if (!mctx) {
@@ -863,9 +976,18 @@ int ogi_replay_tcg_event_log_ex(const uint8_t *log, size_t log_len,
                 return -1;
             }
             memcpy(replayed_pcrs_out[pcr_idx], next_pcr, 32);
-        }
-        if (claims_out && ev_type != EV_NO_ACTION) {
-            extract_tcg_event_claims(pcr_idx, ev_type, ev_data, ev_sz, claims_out);
+
+            if (pcr_idx == 7 && ev_type == EV_SEPARATOR) {
+                pcr7_separator_seen = true;
+            } else if (claims_out && sha256_matches_buf(mctx, ev_data, ev_sz, sha256_dig)) {
+                /*
+                 * Cryptographically bind claims: only extract semantic boot claims
+                 * from quoted PCRs (< 8) whose raw ev_data hashes exactly to the
+                 * SHA-256 digest extended into the replayed PCR register.
+                 */
+                extract_tcg_event_claims(pcr_idx, ev_type, pcr7_separator_seen,
+                                         ev_data, ev_sz, claims_out);
+            }
         }
         entries++;
     }
@@ -873,7 +995,11 @@ int ogi_replay_tcg_event_log_ex(const uint8_t *log, size_t log_len,
     EVP_MD_CTX_free(mctx);
     *entries_out = entries;
     if (quoted_pcrs) {
-        *matches_out = (memcmp(replayed_pcrs_out, quoted_pcrs, SUD_QUOTE_MAX_PCRS * 32) == 0);
+        *matches_out = (CRYPTO_memcmp(replayed_pcrs_out, quoted_pcrs, SUD_QUOTE_MAX_PCRS * 32) == 0);
+        if (!*matches_out && claims_out) {
+            /* Never leave unattested boot claims populated when replay != quoted PCRs */
+            memset(claims_out, 0, sizeof(*claims_out));
+        }
     }
     return 0;
 }
@@ -913,13 +1039,13 @@ int ogi_verify_quote_bundle(const uint8_t *buf, size_t len,
 
     size_t expected_total = sizeof(hdr) + (size_t)hdr.ak_pub_len + (size_t)hdr.quoted_len +
                             (size_t)hdr.sig_r_len + (size_t)hdr.sig_s_len + (size_t)hdr.event_log_len;
-    if (expected_total != len) {
+    if (expected_total != len || hdr.event_log_len > SUD_QUOTE_MAX_EVENT_LOG) {
         snprintf(out->error, sizeof(out->error), "Truncated/malformed bundle (len=%zu expected=%zu)",
                  len, expected_total);
         return -1;
     }
 
-    if (expected_nonce && memcmp(hdr.nonce, expected_nonce, 32) != 0) {
+    if (expected_nonce && CRYPTO_memcmp(hdr.nonce, expected_nonce, 32) != 0) {
         snprintf(out->error, sizeof(out->error), "Bundle header nonce does not match expected server nonce");
         return -1;
     }
@@ -976,7 +1102,7 @@ int ogi_verify_quote_bundle(const uint8_t *buf, size_t len,
         memcpy(expected_extra, want_nonce, 32);
     }
 
-    if (att.extra_data_len != 32 || memcmp(att.extra_data, expected_extra, 32) != 0) {
+    if (att.extra_data_len != 32 || CRYPTO_memcmp(att.extra_data, expected_extra, 32) != 0) {
         snprintf(out->error, sizeof(out->error),
                  out->claims_bound
                      ? "TPMS_ATTEST.extraData bound claims mismatch (tampered nonce/posture/ebpf)"
@@ -989,7 +1115,7 @@ int ogi_verify_quote_bundle(const uint8_t *buf, size_t len,
         return -1;
     }
 
-    /* Recompute SHA-256(concat(selected PCRs)) */
+    /* Recompute SHA-256(concat(selected PCRs)) and enforce header/signed PCR parity */
     uint8_t calc_pcr_digest[32];
     unsigned int dlen = 0;
     EVP_MD_CTX *mctx = EVP_MD_CTX_new();
@@ -1003,12 +1129,19 @@ int ogi_verify_quote_bundle(const uint8_t *buf, size_t len,
         if (att.pcr_select_mask & (1U << p)) {
             EVP_DigestUpdate(mctx, hdr.pcr_values[p], 32);
             matched_pcrs++;
+        } else {
+            /* Never expose unsigned/unquoted header PCR bytes to callers */
+            memset(out->pcr_values[p], 0, 32);
         }
     }
     bool dig_ok = (EVP_DigestFinal_ex(mctx, calc_pcr_digest, &dlen) == 1 && dlen == 32);
     EVP_MD_CTX_free(mctx);
-    if (!dig_ok || matched_pcrs == 0 || memcmp(calc_pcr_digest, att.pcr_digest, 32) != 0) {
-        snprintf(out->error, sizeof(out->error), "Recomputed PCR digest does not match TPMS_ATTEST.pcrDigest");
+    if (!dig_ok || matched_pcrs == 0 ||
+        att.pcr_select_mask != hdr.pcr_mask ||
+        (uint16_t)matched_pcrs != hdr.pcr_count ||
+        CRYPTO_memcmp(calc_pcr_digest, att.pcr_digest, 32) != 0) {
+        snprintf(out->error, sizeof(out->error),
+                 "Recomputed PCR digest or PCR selection mask does not match TPMS_ATTEST");
         return -1;
     }
 
@@ -1018,6 +1151,8 @@ int ogi_verify_quote_bundle(const uint8_t *buf, size_t len,
     }
 
     out->tpm2_signed      = true;
+    out->pcr_mask         = att.pcr_select_mask;
+    out->pcr_count        = (uint16_t)matched_pcrs;
     out->tpm_clock        = att.clock_val;
     out->reset_count      = att.reset_count;
     out->restart_count    = att.restart_count;
@@ -1037,12 +1172,13 @@ int ogi_verify_quote_bundle(const uint8_t *buf, size_t len,
         }
     }
 
-    if (hdr.event_log_len > 0) {
+    if (hdr.event_log_len > 0 &&
+        att.pcr_select_mask == ((1U << SUD_QUOTE_MAX_PCRS) - 1U)) {
         uint8_t replayed[SUD_QUOTE_MAX_PCRS][32];
         uint32_t entries = 0;
         bool matches = false;
         if (ogi_replay_tcg_event_log_ex(event_log, hdr.event_log_len,
-                                        hdr.pcr_values, replayed,
+                                        out->pcr_values, replayed,
                                         &entries, &matches, &out->boot_claims) == 0) {
             out->event_log_replayed = true;
             out->event_log_entries = entries;

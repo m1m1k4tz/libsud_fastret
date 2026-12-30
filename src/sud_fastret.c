@@ -966,7 +966,8 @@ static void fill_attest_nonce(uint8_t nonce[32], uint32_t pid)
 static void sud_attest_handshake(bool want_stage2)
 {
     const char *env_sock = getenv("SUD_ATTEST_SOCK");
-    bool using_default_sock = (!env_sock || !env_sock[0]);
+    bool using_default_sock = (!env_sock || !env_sock[0] ||
+                               strcmp(env_sock, SUD_ATTEST_DEFAULT_SOCK) == 0);
     const char *sock_path = using_default_sock ? SUD_ATTEST_DEFAULT_SOCK : env_sock;
 
     struct sockaddr_un addr;

@@ -11,6 +11,8 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -49,7 +51,10 @@
 #define SO_PEERPIDFD 77
 #endif
 
-#define MAX_SUBSCRIBERS 8
+#define MAX_SUBSCRIBERS             16
+#define MAX_SUBSCRIBERS_PER_UID     8
+#define MAX_LOCKED_FILES_PER_TARGET 64
+#define MAX_ACCEPT_PER_POLL         32
 
 /* =========================================================================
  * Minimal FIPS 180-4 SHA-256 (zero OpenSSL dependency)
@@ -167,6 +172,7 @@ struct tracked_target {
     uid_t    owner_uid;
     uint64_t cookie;
     int      pidfd;
+    uint32_t locked_files;
 };
 
 struct event_subscriber {
@@ -312,7 +318,8 @@ static void broadcast_event(uint16_t ev_type, uint32_t required_flag,
             }
         }
         ssize_t n = sendmsg(g_subs[i].fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        if ((n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) ||
+            (n >= 0 && (size_t)n != sizeof(hdr) + payload_len)) {
             drop_subscriber(i);
         }
     }
@@ -649,7 +656,7 @@ static uint8_t *tpm2_read_nv_blob(uint32_t nv_index, size_t *out_len)
         rc = Esys_NV_Read(g_tpm_esys, ESYS_TR_RH_OWNER, nv_handle,
                           ESYS_TR_PASSWORD, ESYS_TR_NONE, ESYS_TR_NONE,
                           chunk, (UINT16)off, &data);
-        if (rc != TSS2_RC_SUCCESS || !data || data->size == 0) {
+        if (rc != TSS2_RC_SUCCESS || !data || data->size == 0 || data->size > chunk) {
             Esys_Free(data);
             free(buf);
             Esys_TR_Close(g_tpm_esys, &nv_handle);
@@ -880,6 +887,7 @@ static uint8_t *read_tcg_event_log(size_t *out_len)
     return buf;
 }
 
+#ifdef HAVE_TPM2_TSS
 static void compute_bound_quote_qualifying_data(const uint8_t nonce[32],
                                                 uint32_t posture_mask,
                                                 uint32_t ebpf_active,
@@ -906,6 +914,7 @@ static void compute_bound_quote_qualifying_data(const uint8_t nonce[32],
     sha256_update(&ctx, le_ebpf, 4);
     sha256_final(&ctx, out);
 }
+#endif
 
 static bool build_tpm2_quote_bundle(uint32_t posture_mask,
                                     uint32_t ebpf_active,
@@ -1068,6 +1077,21 @@ static const char *denial_type_str(unsigned int type)
     }
 }
 
+static void fprint_json_escaped(FILE *fp, const char *s, size_t max_len)
+{
+    for (size_t i = 0; i < max_len && s[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') {
+            fputc('\\', fp);
+            fputc((int)c, fp);
+        } else if (c < 0x20U || c == 0x7fU) {
+            fprintf(fp, "\\u%04x", (unsigned)c);
+        } else {
+            fputc((int)c, fp);
+        }
+    }
+}
+
 static int on_denial_event(void *ctx, void *data, size_t data_sz)
 {
     (void)ctx;
@@ -1079,9 +1103,11 @@ static int on_denial_event(void *ctx, void *data, size_t data_sz)
     if (g_json_logs) {
         fprintf(stderr,
                 "{\"event\":\"denial\",\"type\":\"%s\",\"target_pid\":%u,\"source_pid\":%u,"
-                "\"source_tid\":%u,\"uid\":%u,\"mode\":%u,\"comm\":\"%.*s\",\"map_id\":%u,\"inode\":%llu}\n",
+                "\"source_tid\":%u,\"uid\":%u,\"mode\":%u,\"comm\":\"",
                 denial_type_str(ev->Type), ev->TargetPid, ev->SourcePid, ev->SourceTid,
-                ev->SourceUid, ev->Mode, PROTECTION_COMM_LEN, ev->SourceComm,
+                ev->SourceUid, ev->Mode);
+        fprint_json_escaped(stderr, ev->SourceComm, PROTECTION_COMM_LEN);
+        fprintf(stderr, "\",\"map_id\":%u,\"inode\":%llu}\n",
                 ev->TargetMapId, ev->TargetInode);
     } else {
         fprintf(stderr,
@@ -1347,6 +1373,62 @@ static int ebpf_lock_file_fd(int slot_idx, int file_fd)
 }
 #endif /* HAVE_EAC_EBPF */
 
+static bool inode_mapped_in_target(uint32_t pid, dev_t dev, ino_t ino)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%u/maps", pid);
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        return false;
+    }
+    unsigned int want_maj = major(dev);
+    unsigned int want_min = minor(dev);
+    char line[512];
+    bool found = false;
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned long long s = 0, e = 0, off = 0, mino = 0;
+        unsigned int dmaj = 0, dmin = 0;
+        char perms[8] = {0};
+        if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu",
+                   &s, &e, perms, &off, &dmaj, &dmin, &mino) == 7) {
+            if (dmaj == want_maj && dmin == want_min && (ino_t)mino == ino) {
+                found = true;
+                break;
+            }
+        }
+    }
+    fclose(fp);
+    return found;
+}
+
+static int lock_file_fd_checked(int slot_idx, uid_t caller_uid, int file_fd)
+{
+    struct stat st;
+    if (file_fd < 0 || fstat(file_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return SUD_ATTEST_STATUS_BAD_REQ;
+    }
+    if (caller_uid != 0 && st.st_uid != caller_uid) {
+        /*
+         * Prevent non-root callers from write-locking arbitrary system data files
+         * (e.g., /etc/passwd, package DBs) via DenyTags -ETXTBSY DoS: non-owned files
+         * may only be locked if they are executable binaries/libraries actively
+         * mapped into the protected target process.
+         */
+        if ((st.st_mode & 0111U) == 0 ||
+            !inode_mapped_in_target(g_targets[slot_idx].pid, st.st_dev, st.st_ino)) {
+            return SUD_ATTEST_STATUS_DENIED;
+        }
+    }
+    if (g_targets[slot_idx].locked_files >= MAX_LOCKED_FILES_PER_TARGET) {
+        return SUD_ATTEST_STATUS_LIMIT;
+    }
+    int rc = ebpf_lock_file_fd(slot_idx, file_fd);
+    if (rc == SUD_ATTEST_STATUS_OK) {
+        g_targets[slot_idx].locked_files++;
+    }
+    return rc;
+}
+
 /* =========================================================================
  * Target Registration, Ownership & Lifecycle Tracking
  * ========================================================================= */
@@ -1369,6 +1451,7 @@ static void untrack_slot(int idx)
     g_targets[idx].owner_uid = 0;
     g_targets[idx].cookie = 0;
     g_targets[idx].pidfd = -1;
+    g_targets[idx].locked_files = 0;
     g_active_count--;
 
     fprintf(stderr, "[sud-attestd] Unregistered pid=%u (active=%d)\n",
@@ -1531,6 +1614,7 @@ static int register_target_pid(uint32_t pid, uid_t owner_uid, int peer_pidfd,
     g_targets[free_idx].owner_uid = owner_uid;
     g_targets[free_idx].cookie = cookie;
     g_targets[free_idx].pidfd = pfd;
+    g_targets[free_idx].locked_files = 0;
     g_active_count++;
 
     *out_cookie = cookie;
@@ -1948,7 +2032,7 @@ static bool handle_client(int cfd)
         } else if (caller_uid != 0 && g_targets[slot].owner_uid != caller_uid) {
             resp.status = SUD_ATTEST_STATUS_DENIED;
         } else {
-            resp.status = (uint16_t)ebpf_lock_file_fd(slot, passed_fd);
+            resp.status = (uint16_t)lock_file_fd_checked(slot, caller_uid, passed_fd);
             resp.cookie = g_targets[slot].cookie;
 #ifdef HAVE_EAC_EBPF
             resp.ebpf_active = (g_skel != NULL) ? 1U : 0U;
@@ -1964,8 +2048,10 @@ static bool handle_client(int cfd)
                    SUD_ATTEST_FLAG_SUB_DROPS;
         }
         uint32_t sub_filter_pid = 0;
-        bool filter_ok = true;
-        if ((req.flags & SUD_ATTEST_FLAG_BY_COOKIE) != 0) {
+        bool filter_ok = has_cred;
+        if (!has_cred) {
+            resp.status = SUD_ATTEST_STATUS_BAD_REQ;
+        } else if ((req.flags & SUD_ATTEST_FLAG_BY_COOKIE) != 0) {
             int slot = find_slot_by_cookie(decode_cookie_nonce(req.nonce));
             if (slot < 0) {
                 filter_ok = false;
@@ -1977,18 +2063,25 @@ static bool handle_client(int cfd)
                 sub_filter_pid = g_targets[slot].pid;
             }
         } else if ((req.flags & SUD_ATTEST_FLAG_SUB_FILTER_PID) != 0) {
-            sub_filter_pid = req.pid;
+            if (!caller_can_manage_pid(caller_uid, caller_pid, req.pid)) {
+                filter_ok = false;
+                resp.status = SUD_ATTEST_STATUS_DENIED;
+            } else {
+                sub_filter_pid = req.pid;
+            }
         }
 
         int sub_idx = -1;
         if (filter_ok) {
+            int uid_subs = 0;
             for (int i = 0; i < MAX_SUBSCRIBERS; i++) {
-                if (!g_subs[i].active) {
+                if (g_subs[i].active && g_subs[i].uid == caller_uid) {
+                    uid_subs++;
+                } else if (!g_subs[i].active && sub_idx < 0) {
                     sub_idx = i;
-                    break;
                 }
             }
-            if (sub_idx < 0) {
+            if (sub_idx < 0 || (caller_uid != 0 && uid_subs >= MAX_SUBSCRIBERS_PER_UID)) {
                 resp.status = SUD_ATTEST_STATUS_LIMIT;
             } else {
                 resp.status = SUD_ATTEST_STATUS_OK;
@@ -2202,11 +2295,14 @@ int main(int argc, char **argv)
 
         if (pr > 0) {
             if (fds[0].revents & POLLIN) {
-                for (;;) {
+                for (int accepted = 0; accepted < MAX_ACCEPT_PER_POLL; accepted++) {
                     int cfd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
                     if (cfd < 0) {
                         break;
                     }
+                    struct timeval ctv = { .tv_sec = 2, .tv_usec = 0 };
+                    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &ctv, sizeof(ctv));
+                    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &ctv, sizeof(ctv));
                     if (!handle_client(cfd)) {
                         close(cfd);
                     }

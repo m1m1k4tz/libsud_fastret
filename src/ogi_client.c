@@ -28,7 +28,8 @@ static void encode_cookie_nonce(uint8_t nonce[32], uint64_t cookie)
 
 static int ogi_connect_sock(const char *sock_path)
 {
-    bool using_default = (!sock_path || !sock_path[0]);
+    bool using_default = (!sock_path || !sock_path[0] ||
+                          strcmp(sock_path, SUD_ATTEST_DEFAULT_SOCK) == 0);
     const char *path = using_default ? SUD_ATTEST_DEFAULT_SOCK : sock_path;
 
     struct sockaddr_un addr;
@@ -444,13 +445,16 @@ static int ogi_subscribe_internal(const char *sock_path, uint32_t sub_flags,
     struct sud_attest_resp resp;
     memset(&resp, 0, sizeof(resp));
     if (!send_full(fd, &req, sizeof(req)) || !recv_full(fd, &resp, sizeof(resp)) ||
-        resp.magic != SUD_ATTEST_IPC_MAGIC || resp.version != SUD_ATTEST_IPC_VERSION ||
-        resp.status != SUD_ATTEST_STATUS_OK) {
+        resp.magic != SUD_ATTEST_IPC_MAGIC || resp.version != SUD_ATTEST_IPC_VERSION) {
         close(fd);
         return -1;
     }
     if (resp_out) {
         *resp_out = resp;
+    }
+    if (resp.status != SUD_ATTEST_STATUS_OK) {
+        close(fd);
+        return -1;
     }
     return fd;
 }
@@ -497,10 +501,11 @@ int ogi_recv_event(int sub_fd, int timeout_ms, struct sud_event_hdr *hdr_out,
 
     if (!recv_full(sub_fd, hdr_out, sizeof(*hdr_out)) ||
         hdr_out->magic != SUD_EVENT_MAGIC ||
-        hdr_out->payload_len > payload_cap) {
+        hdr_out->payload_len > payload_cap ||
+        (hdr_out->payload_len > 0 && !payload_buf)) {
         return -1;
     }
-    if (hdr_out->payload_len > 0 && payload_buf) {
+    if (hdr_out->payload_len > 0) {
         if (!recv_full(sub_fd, payload_buf, hdr_out->payload_len)) {
             return -1;
         }
