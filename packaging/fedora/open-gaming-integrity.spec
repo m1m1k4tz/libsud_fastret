@@ -71,3 +71,8 @@ make install DESTDIR=%{buildroot} PREFIX=%{_prefix} LIBDIR=%{_libdir} \
 %{_libdir}/libogi_verify.a
 %{_libdir}/pkgconfig/ogi-client.pc
 %{_libdir}/pkgconfig/ogi-verify.pc
+
+%changelog
+* Tue Dec 29 2026 open-gaming-integrity contributors <alexanderjarnold@icloud.com> - 1.0.0-1
+- Initial Fedora RPM packaging for open-gaming-integrity and devel subpackage
+

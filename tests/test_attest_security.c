@@ -194,7 +194,7 @@ static void test_per_uid_quota_and_cross_uid_denial(const char *sock_path, int m
 
     /* 2. Spawn max_per_uid + 1 same-UID children; last registration must hit LIMIT */
     int total = max_per_uid + 1;
-    pid_t kids[16];
+    pid_t kids[16] = {0};
     if (total > 16) total = 16;
     for (int i = 0; i < total; i++) {
         kids[i] = fork();
@@ -709,9 +709,14 @@ static void test_ek_cert_verification(void)
     X509_gmtime_adj(X509_getm_notBefore(ca_cert), -3600);
     X509_gmtime_adj(X509_getm_notAfter(ca_cert), 86400);
     X509_set_pubkey(ca_cert, ca_key);
-    X509_NAME_add_entry_by_txt(X509_get_subject_name(ca_cert), "CN", MBSTRING_ASC,
-                               (const unsigned char *)"Test-TPM-Root-CA", -1, -1, 0);
-    X509_set_issuer_name(ca_cert, X509_get_subject_name(ca_cert));
+    {
+        X509_NAME *cn = X509_NAME_new();
+        X509_NAME_add_entry_by_txt(cn, "CN", MBSTRING_ASC,
+                                   (const unsigned char *)"Test-TPM-Root-CA", -1, -1, 0);
+        X509_set_subject_name(ca_cert, cn);
+        X509_set_issuer_name(ca_cert, cn);
+        X509_NAME_free(cn);
+    }
     {
         X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, NULL, NID_basic_constraints, "critical,CA:TRUE");
         if (ext) {
@@ -727,9 +732,14 @@ static void test_ek_cert_verification(void)
     X509_gmtime_adj(X509_getm_notBefore(bad_ca), -3600);
     X509_gmtime_adj(X509_getm_notAfter(bad_ca), 86400);
     X509_set_pubkey(bad_ca, bad_ca_key);
-    X509_NAME_add_entry_by_txt(X509_get_subject_name(bad_ca), "CN", MBSTRING_ASC,
-                               (const unsigned char *)"Untrusted-CA", -1, -1, 0);
-    X509_set_issuer_name(bad_ca, X509_get_subject_name(bad_ca));
+    {
+        X509_NAME *cn = X509_NAME_new();
+        X509_NAME_add_entry_by_txt(cn, "CN", MBSTRING_ASC,
+                                   (const unsigned char *)"Untrusted-CA", -1, -1, 0);
+        X509_set_subject_name(bad_ca, cn);
+        X509_set_issuer_name(bad_ca, cn);
+        X509_NAME_free(cn);
+    }
     {
         X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, NULL, NID_basic_constraints, "critical,CA:TRUE");
         if (ext) {
@@ -745,8 +755,13 @@ static void test_ek_cert_verification(void)
     X509_gmtime_adj(X509_getm_notBefore(ek_cert), -3600);
     X509_gmtime_adj(X509_getm_notAfter(ek_cert), 86400);
     X509_set_pubkey(ek_cert, ek_key);
-    X509_NAME_add_entry_by_txt(X509_get_subject_name(ek_cert), "CN", MBSTRING_ASC,
-                               (const unsigned char *)"Test-TPM-EK", -1, -1, 0);
+    {
+        X509_NAME *cn = X509_NAME_new();
+        X509_NAME_add_entry_by_txt(cn, "CN", MBSTRING_ASC,
+                                   (const unsigned char *)"Test-TPM-EK", -1, -1, 0);
+        X509_set_subject_name(ek_cert, cn);
+        X509_NAME_free(cn);
+    }
     X509_set_issuer_name(ek_cert, X509_get_subject_name(ca_cert));
     X509_sign(ek_cert, ca_key, EVP_sha256());
 
