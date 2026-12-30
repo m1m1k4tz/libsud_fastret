@@ -1,7 +1,7 @@
 From 95adb32408c637d46ace8099aa5867dbb73fa1c5 Mon Sep 17 00:00:00 2001
 From: Alexander Arnold <alexanderjarnold@icloud.com>
 Date: Tue, 29 Dec 2026 16:51:15 +0000
-Subject: [PATCH RFC v5 2/3] x86/entry: implement SUD SYSRETQ trampoline
+Subject: [PATCH RFC 2/3] x86/entry: implement SUD SYSRETQ trampoline
  dispatch
 
 Implement arch_validate_sud_trampoline_rip() and
