@@ -41,6 +41,7 @@ descriptors for integrating third-party Linux anti-cheat runtimes and backends.
 
 %install
 make install DESTDIR=%{buildroot} PREFIX=%{_prefix} LIBDIR=%{_libdir} \
+             BINDIR=%{_bindir} SBINDIR=%{_sbindir} \
              SYSTEMDDIR=%{_unitdir} SYSUSERSDIR=%{_sysusersdir}
 
 %post
