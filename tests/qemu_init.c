@@ -285,9 +285,9 @@ int main(void)
     fails += run_cmd("Linux kselftest sud_test (live PR_SYS_DISPATCH_TRAMPOLINE_ON)",
                      sud_argv, base_env);
 
-    /* 1b. Kernel security audit suite (35 tests, live PR_SYS_DISPATCH_TRAMPOLINE_ON) */
+    /* 1b. Kernel security audit suite (43 tests, live PR_SYS_DISPATCH_TRAMPOLINE_ON) */
     char *sec_argv[] = { "/test_kernel_security", "--require-trampoline", NULL };
-    fails += run_cmd("Kernel security audit suite (35 tests, live trampoline)",
+    fails += run_cmd("Kernel security audit suite (43 tests, live trampoline)",
                      sec_argv, base_env);
 
     /* 1c. Userspace security audit suite (Stage 1 LD_PRELOAD) */

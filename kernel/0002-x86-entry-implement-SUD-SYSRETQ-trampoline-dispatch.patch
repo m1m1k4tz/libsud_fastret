@@ -1,6 +1,6 @@
-From 5e8bcf454b14eda013e7f6241eb199322e0c38d3 Mon Sep 17 00:00:00 2001
+From d575f055e04e5df7815d781333913d0735f92e0b Mon Sep 17 00:00:00 2001
 From: Alexander Arnold <alexanderjarnold@icloud.com>
-Date: Thu, 31 Dec 2026 00:10:35 +0000
+Date: Thu, 31 Dec 2026 00:24:32 +0000
 Subject: [PATCH RFC] x86/entry: implement SUD SYSRETQ trampoline dispatch
 
 Implement arch_validate_sud_trampoline() and
@@ -32,17 +32,17 @@ PR_SYS_DISPATCH_TRAMPOLINE_ON:
    unpaired PTRACE_SYSCALL, audit, and tracepoint exit events.
 
 arch_validate_sud_trampoline() inspects the target task's CET User
-Shadow Stack feature bit (ARCH_SHSTK_SHSTK) and enforces strict
+Shadow Stack feature bit (ARCH_SHSTK_SHSTK) and enforces strict non-NULL,
 non-wrapping < TASK_SIZE_MAX bounds on rip, the 48-byte trampoline
 control block, and the selector byte so neither prctl() nor cross-task
-CRIU ptrace restore can accept guard-page straddling or non-canonical
-addresses.
+CRIU ptrace restore can accept LAM tag-only NULLs, guard-page straddling,
+or non-canonical addresses.
 
 Signed-off-by: Alexander Arnold <alexanderjarnold@icloud.com>
 ---
  arch/x86/entry/Makefile |   4 ++
- arch/x86/entry/sud.c    | 121 ++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 125 insertions(+)
+ arch/x86/entry/sud.c    | 122 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 126 insertions(+)
  create mode 100644 arch/x86/entry/sud.c
 
 diff --git a/arch/x86/entry/Makefile b/arch/x86/entry/Makefile
@@ -59,10 +59,10 @@ index 83b4762d6e..239f551325 100644
 +endif
 diff --git a/arch/x86/entry/sud.c b/arch/x86/entry/sud.c
 new file mode 100644
-index 0000000000..81f8bace4b
+index 0000000000..0561d3ecbb
 --- /dev/null
 +++ b/arch/x86/entry/sud.c
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,122 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * x86-64 Syscall User Dispatch (SUD) zero-SIGSYS SYSRETQ trampoline support.
@@ -121,7 +121,8 @@ index 0000000000..81f8bace4b
 +	 * control block and selector byte so neither can land on or
 +	 * straddle the top guard page (or non-canonical space under LAM).
 +	 */
-+	if (untagged_tls + tls_len < untagged_tls ||
++	if (!untagged_tls || !untagged_sel ||
++	    untagged_tls + tls_len < untagged_tls ||
 +	    untagged_tls + tls_len > TASK_SIZE_MAX ||
 +	    untagged_sel >= TASK_SIZE_MAX)
 +		return -EFAULT;

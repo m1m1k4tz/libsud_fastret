@@ -1,6 +1,6 @@
-From 3ce0147482f79df714368a7e558d777746c82094 Mon Sep 17 00:00:00 2001
+From 39ddf7b7b4e6f4c10a4c9a5d0c692c5083da7e4d Mon Sep 17 00:00:00 2001
 From: Alexander Arnold <alexanderjarnold@icloud.com>
-Date: Thu, 31 Dec 2026 00:10:35 +0000
+Date: Thu, 31 Dec 2026 00:24:32 +0000
 Subject: [PATCH RFC] entry/sud: add PR_SYS_DISPATCH_TRAMPOLINE_ON core
  plumbing
 
@@ -36,12 +36,17 @@ Key semantics enforced by the generic layer:
   checkpoint/restore tools can inspect and restore trampoline state
   without reading tracee memory via copy_from_user(). Cross-task
   address validation untags pointers against the tracee's mm using
-  untagged_addr_remote() under mmap_read_lock(), checks wrap-around,
-  and validates rip, trampoline_tls, and selector through
+  untagged_addr_remote() under mmap_read_lock(), rejects NULL-untagged
+  (tag-only LAM), wrap-around, and 64->32 truncated fields, and
+  validates rip, trampoline_tls, and selector through
   arch_validate_sud_trampoline().
 - sysctl kernel.syscall_user_dispatch=0 denies trampoline registration
   immediately with -EPERM before reading userspace or calling arch
   validators, while still allowing disarming via PR_SYS_DISPATCH_OFF.
+- Fatal selector faults and invalid selector bytes mark sd->on_dispatch
+  before calling force_exit_sig() so syscall_exit_work() suppresses
+  unpaired PTRACE_SYSCALL, audit, and tracepoint exit events for a
+  syscall that never entered.
 - Both PR_SYS_DISPATCH_EXCLUSIVE_ON and PR_SYS_DISPATCH_INCLUSIVE_ON
   ranges are supported via cfg.flags.
 - clear_syscall_work_syscall_user_dispatch() explicitly clears
@@ -53,9 +58,9 @@ Signed-off-by: Alexander Arnold <alexanderjarnold@icloud.com>
  include/linux/syscall_user_dispatch.h       |  19 +-
  include/linux/syscall_user_dispatch_types.h |   4 +
  include/uapi/linux/prctl.h                  |  12 +
- include/uapi/linux/ptrace.h                 |  25 +++
- kernel/entry/syscall_user_dispatch.c        | 234 ++++++++++++++++++--
- 5 files changed, 275 insertions(+), 19 deletions(-)
+ include/uapi/linux/ptrace.h                 |  25 ++
+ kernel/entry/syscall_user_dispatch.c        | 248 ++++++++++++++++++--
+ 5 files changed, 289 insertions(+), 19 deletions(-)
 
 diff --git a/include/linux/syscall_user_dispatch.h b/include/linux/syscall_user_dispatch.h
 index 3dd30f4b27..f440c83bf9 100644
@@ -173,7 +178,7 @@ index 5f8ef61567..2751065fa2 100644
  
  /*
 diff --git a/kernel/entry/syscall_user_dispatch.c b/kernel/entry/syscall_user_dispatch.c
-index 7d1dd7f1bf..1dbbb109f3 100644
+index 7d1dd7f1bf..79730beb93 100644
 --- a/kernel/entry/syscall_user_dispatch.c
 +++ b/kernel/entry/syscall_user_dispatch.c
 @@ -4,9 +4,11 @@
@@ -209,7 +214,23 @@ index 7d1dd7f1bf..1dbbb109f3 100644
  static void trigger_sigsys(struct pt_regs *regs)
  {
  	struct kernel_siginfo info;
-@@ -61,6 +77,10 @@ bool syscall_user_dispatch(struct pt_regs *regs)
+@@ -46,6 +62,7 @@ bool syscall_user_dispatch(struct pt_regs *regs)
+ 
+ 	if (likely(sd->selector)) {
+ 		if (unlikely(get_user(state, untagged_addr(sd->selector)))) {
++			sd->on_dispatch = true;
+ 			force_exit_sig(SIGSEGV);
+ 			return true;
+ 		}
+@@ -54,6 +71,7 @@ bool syscall_user_dispatch(struct pt_regs *regs)
+ 			return false;
+ 
+ 		if (state != SYSCALL_DISPATCH_FILTER_BLOCK) {
++			sd->on_dispatch = true;
+ 			force_exit_sig(SIGSYS);
+ 			return true;
+ 		}
+@@ -61,6 +79,10 @@ bool syscall_user_dispatch(struct pt_regs *regs)
  
  	sd->on_dispatch = true;
  	syscall_rollback(current, regs);
@@ -220,7 +241,7 @@ index 7d1dd7f1bf..1dbbb109f3 100644
  	trigger_sigsys(regs);
  
  	return true;
-@@ -70,6 +90,10 @@ static int task_set_syscall_user_dispatch(struct task_struct *task, unsigned lon
+@@ -70,6 +92,10 @@ static int task_set_syscall_user_dispatch(struct task_struct *task, unsigned lon
  					  unsigned long offset, unsigned long len,
  					  char __user *selector)
  {
@@ -231,7 +252,7 @@ index 7d1dd7f1bf..1dbbb109f3 100644
  	switch (mode) {
  	case PR_SYS_DISPATCH_OFF:
  		if (offset || len || selector)
-@@ -95,6 +119,71 @@ static int task_set_syscall_user_dispatch(struct task_struct *task, unsigned lon
+@@ -95,6 +121,72 @@ static int task_set_syscall_user_dispatch(struct task_struct *task, unsigned lon
  		offset = offset + len;
  		len = -len;
  		break;
@@ -253,7 +274,8 @@ index 7d1dd7f1bf..1dbbb109f3 100644
 +
 +		tramp_tls = (struct syscall_user_dispatch_trampoline __user *)selector;
 +		untagged_tls = untagged_addr(tramp_tls);
-+		if ((unsigned long)untagged_tls + sizeof(*tramp_tls) <
++		if (!untagged_tls ||
++		    (unsigned long)untagged_tls + sizeof(*tramp_tls) <
 +		    (unsigned long)untagged_tls ||
 +		    !access_ok(untagged_tls, sizeof(*tramp_tls)))
 +			return -EFAULT;
@@ -287,7 +309,7 @@ index 7d1dd7f1bf..1dbbb109f3 100644
 +
 +		selector = (char __user *)(uintptr_t)cfg.selector_ptr;
 +		untagged_sel = untagged_addr(selector);
-+		if (!access_ok(untagged_sel, sizeof(*selector)))
++		if (!untagged_sel || !access_ok(untagged_sel, sizeof(*selector)))
 +			return -EFAULT;
 +
 +		ret = arch_validate_sud_trampoline(task,
@@ -303,7 +325,7 @@ index 7d1dd7f1bf..1dbbb109f3 100644
  	default:
  		return -EINVAL;
  	}
-@@ -119,6 +208,8 @@ static int task_set_syscall_user_dispatch(struct task_struct *task, unsigned lon
+@@ -119,6 +211,8 @@ static int task_set_syscall_user_dispatch(struct task_struct *task, unsigned lon
  	task->syscall_dispatch.selector = selector;
  	task->syscall_dispatch.offset = offset;
  	task->syscall_dispatch.len = len;
@@ -312,7 +334,7 @@ index 7d1dd7f1bf..1dbbb109f3 100644
  	task->syscall_dispatch.on_dispatch = false;
  
  	if (mode != PR_SYS_DISPATCH_OFF)
-@@ -139,39 +230,148 @@ int syscall_user_dispatch_get_config(struct task_struct *task, unsigned long siz
+@@ -139,39 +233,159 @@ int syscall_user_dispatch_get_config(struct task_struct *task, unsigned long siz
  				     void __user *data)
  {
  	struct syscall_user_dispatch *sd = &task->syscall_dispatch;
@@ -414,7 +436,8 @@ index 7d1dd7f1bf..1dbbb109f3 100644
 +	mmap_read_unlock(mm);
 +	mmput(mm);
 +
-+	if ((unsigned long)untagged_tls + sizeof(*tramp_tls) <
++	if (!untagged_tls || !untagged_sel ||
++	    (unsigned long)untagged_tls + sizeof(*tramp_tls) <
 +	    (unsigned long)untagged_tls ||
 +	    !access_ok(untagged_tls, sizeof(*tramp_tls)) ||
 +	    !access_ok(untagged_sel, sizeof(*selector)))
@@ -467,8 +490,18 @@ index 7d1dd7f1bf..1dbbb109f3 100644
 +		if (cfg2.trampoline_tls || cfg2.trampoline_rip)
 +			return -EINVAL;
 +
-+		return task_set_syscall_user_dispatch(task, cfg2.mode, cfg2.offset,
-+						      cfg2.len,
++		if (cfg2.mode != (unsigned long)cfg2.mode)
++			return -EINVAL;
++
++		if (cfg2.offset != (unsigned long)cfg2.offset ||
++		    cfg2.len != (unsigned long)cfg2.len ||
++		    cfg2.selector != (uintptr_t)cfg2.selector)
++			return -EFAULT;
++
++		return task_set_syscall_user_dispatch(task,
++						      (unsigned long)cfg2.mode,
++						      (unsigned long)cfg2.offset,
++						      (unsigned long)cfg2.len,
 +						      (char __user *)(uintptr_t)cfg2.selector);
 +	}
  
