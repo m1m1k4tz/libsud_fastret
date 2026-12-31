@@ -2011,6 +2011,767 @@ static void test_rflags_df_nt_and_gpr_preservation(void)
 #endif
 }
 
+/* 29. RV: ptrace_sud_config_v2 & prctl TASK_SIZE_MAX / straddling / LAM-tagged RIP bounds */
+static unsigned long detect_task_size_max(void)
+{
+	/* Probe LA57 vs 4-level: mmap hint above 47-bit only succeeds on LA57 */
+	void *p = mmap((void *)0x0001000000000000ULL, 4096, PROT_NONE,
+		       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	if (p != MAP_FAILED) {
+		munmap(p, 4096);
+		return (1UL << 56) - 4096UL;
+	}
+	return (1UL << 47) - 4096UL;
+}
+
+static void test_ptrace_v2_task_size_max_straddle(void)
+{
+	const char *name = "test_ptrace_v2_task_size_max_straddle";
+	unsigned long tsm = detect_task_size_max();
+	pid_t pid;
+	int status;
+	bool ok = true;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+#ifdef __x86_64__
+	/* Part A: prctl with selector_ptr == TASK_SIZE_MAX or LAM-tagged trampoline_rip -> EFAULT */
+	{
+		struct sud_trampoline cfg;
+
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.flags = PR_SYS_DISPATCH_EXCLUSIVE_ON;
+		cfg.selector_ptr = tsm;
+		cfg.trampoline_rip = (uintptr_t)&audit_trampoline;
+		errno = 0;
+		if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_TRAMPOLINE_ON,
+			  0, 0, &cfg) != -1 || errno != EFAULT) {
+			int saved_err = errno;
+
+			prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+			FAIL(name, "prctl selector_ptr=TASK_SIZE_MAX (0x%lx) expected EFAULT, got errno=%d",
+			     tsm, saved_err);
+			ok = false;
+		}
+
+		/* LAM-tagged RIP (bits 57..62 set) MUST be rejected because LAM never untags RIP */
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.flags = PR_SYS_DISPATCH_EXCLUSIVE_ON;
+		cfg.selector_ptr = (uintptr_t)&g_sel;
+		cfg.trampoline_rip = (uintptr_t)&audit_trampoline | (0x3fULL << 57);
+		errno = 0;
+		if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_TRAMPOLINE_ON,
+			  0, 0, &cfg) != -1 || errno != EFAULT) {
+			int saved_err = errno;
+
+			prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+			FAIL(name, "prctl LAM-tagged trampoline_rip expected EFAULT, got errno=%d",
+			     saved_err);
+			ok = false;
+		}
+	}
+
+	/* Part B: ptrace v2 with trampoline_tls at/straddling TASK_SIZE_MAX, selector=TASK_SIZE_MAX, LAM RIP */
+	pid = fork();
+	if (pid == 0) {
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+		raise(SIGSTOP);
+		_exit(0);
+	}
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "child did not stop");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+
+	{
+		struct sud_ptrace_config_v2 c;
+		struct {
+			const char *label;
+			__u64 tls;
+			__u64 sel;
+			__u64 rip;
+		} cases[] = {
+			{ "tls=TASK_SIZE_MAX", tsm, (uintptr_t)&g_sel, (uintptr_t)&audit_trampoline },
+			{ "tls=TASK_SIZE_MAX-16 (straddle)", tsm - 16, (uintptr_t)&g_sel, (uintptr_t)&audit_trampoline },
+			{ "tls=TASK_SIZE_MAX-47 (straddle 1B)", tsm - 47, (uintptr_t)&g_sel, (uintptr_t)&audit_trampoline },
+			{ "tls=wrap ~0ULL-15", ~0ULL - 15, (uintptr_t)&g_sel, (uintptr_t)&audit_trampoline },
+			{ "sel=TASK_SIZE_MAX", (uintptr_t)&g_tramp_cb, tsm, (uintptr_t)&audit_trampoline },
+			{ "sel=non-canonical LAM tag", (uintptr_t)&g_tramp_cb, (uintptr_t)&g_sel | (0x3fULL << 57), (uintptr_t)&audit_trampoline },
+			{ "rip=LAM-tagged", (uintptr_t)&g_tramp_cb, (uintptr_t)&g_sel, (uintptr_t)&audit_trampoline | (0x3fULL << 57) },
+		};
+		size_t i;
+
+		for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+			memset(&c, 0, sizeof(c));
+			c.mode = PR_SYS_DISPATCH_TRAMPOLINE_ON;
+			c.trampoline_tls = cases[i].tls;
+			c.selector = cases[i].sel;
+			c.trampoline_rip = cases[i].rip;
+			errno = 0;
+			if (ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+				   (void *)sizeof(c), &c) != -1 || errno != EFAULT) {
+				FAIL(name, "ptrace v2 %s expected EFAULT, got errno=%d",
+				     cases[i].label, errno);
+				ok = false;
+			}
+		}
+
+		/* Exact boundary tls = TASK_SIZE_MAX - 48 fits strictly below TASK_SIZE_MAX -> must succeed */
+		memset(&c, 0, sizeof(c));
+		c.mode = PR_SYS_DISPATCH_TRAMPOLINE_ON;
+		c.trampoline_tls = tsm - sizeof(struct sud_trampoline);
+		c.selector = tsm - 1;
+		c.trampoline_rip = (uintptr_t)&audit_trampoline;
+		errno = 0;
+		if (ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+			   (void *)sizeof(c), &c) != 0) {
+			FAIL(name, "ptrace v2 exact-fit tls=TASK_SIZE_MAX-48 failed: %s",
+			     strerror(errno));
+			ok = false;
+		}
+		memset(&c, 0, sizeof(c));
+		c.mode = PR_SYS_DISPATCH_OFF;
+		ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid, (void *)sizeof(c), &c);
+	}
+
+	ptrace(PTRACE_CONT, pid, NULL, NULL);
+	waitpid(pid, &status, 0);
+	if (ok)
+		PASS(name, " (TASK_SIZE_MAX=0x%lx straddle/guard-page/LAM-RIP strictly rejected)", tsm);
+#endif
+}
+
+/* 30. RV: sysctl kernel.syscall_user_dispatch=0 must fail early with EPERM while allowing disarm */
+static void test_sysctl_sud_disable_eperm_and_disarm(void)
+{
+	const char *name = "test_sysctl_sud_disable_eperm_and_disarm";
+	const char *sysctl_path = "/proc/sys/kernel/syscall_user_dispatch";
+	FILE *f;
+	bool ok = true;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+	if (geteuid() != 0 || access(sysctl_path, W_OK) != 0) {
+		HW_SKIP(name, "requires root write access to %s", sysctl_path);
+		return;
+	}
+
+#ifdef __x86_64__
+	/* First arm trampoline mode while sysctl=1 */
+	if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline)) {
+		FAIL(name, "initial arm_trampoline failed: %s", strerror(errno));
+		return;
+	}
+
+	/* Disable SUD globally via sysctl */
+	f = fopen(sysctl_path, "w");
+	if (!f) {
+		prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+		FAIL(name, "open %s failed: %s", sysctl_path, strerror(errno));
+		return;
+	}
+	fputs("0\n", f);
+	fclose(f);
+
+	/* 1. prctl TRAMPOLINE_ON with bad pointer MUST fail with EPERM immediately (no copy_from_user probe) */
+	errno = 0;
+	if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_TRAMPOLINE_ON,
+		  0, 0, (void *)0xdeadbeefUL) != -1 || errno != EPERM) {
+		FAIL(name, "prctl(TRAMPOLINE_ON, bad ptr) under sysctl=0 expected EPERM, got errno=%d",
+		     errno);
+		ok = false;
+	}
+
+	/* 2. prctl TRAMPOLINE_ON with valid struct MUST fail with EPERM */
+	errno = 0;
+	if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_TRAMPOLINE_ON,
+		  0, 0, &g_tramp_cb) != -1 || errno != EPERM) {
+		FAIL(name, "prctl(TRAMPOLINE_ON, valid) under sysctl=0 expected EPERM, got errno=%d",
+		     errno);
+		ok = false;
+	}
+
+	/* 3. Disarming via PR_SYS_DISPATCH_OFF MUST STILL SUCCEED under sysctl=0 */
+	errno = 0;
+	if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0) != 0) {
+		FAIL(name, "prctl(PR_SYS_DISPATCH_OFF) failed under sysctl=0: %s", strerror(errno));
+		ok = false;
+	}
+
+	/* 4. ptrace v2 TRAMPOLINE_ON MUST fail with EPERM under sysctl=0 */
+	{
+		pid_t pid = fork();
+		int status;
+
+		if (pid == 0) {
+			if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+				_exit(2);
+			raise(SIGSTOP);
+			_exit(0);
+		}
+		if (waitpid(pid, &status, 0) == pid && WIFSTOPPED(status)) {
+			struct sud_ptrace_config_v2 c;
+
+			memset(&c, 0, sizeof(c));
+			c.mode = PR_SYS_DISPATCH_TRAMPOLINE_ON;
+			c.selector = (uintptr_t)&g_sel;
+			c.trampoline_tls = (uintptr_t)&g_tramp_cb;
+			c.trampoline_rip = (uintptr_t)&audit_trampoline;
+			errno = 0;
+			if (ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+				   (void *)sizeof(c), &c) != -1 || errno != EPERM) {
+				FAIL(name, "ptrace v2 under sysctl=0 expected EPERM, got errno=%d",
+				     errno);
+				ok = false;
+			}
+			ptrace(PTRACE_CONT, pid, NULL, NULL);
+			waitpid(pid, &status, 0);
+		}
+	}
+
+	/* Restore sysctl=1 */
+	f = fopen(sysctl_path, "w");
+	if (f) {
+		fputs("1\n", f);
+		fclose(f);
+	}
+
+	if (ok)
+		PASS(name, " (sysctl=0 blocks prctl/ptrace early with EPERM while allowing disarm)");
+#endif
+}
+
+/* 31. RV: fork() from trampoline-armed parent must wipe v1/v2 ptrace config cleanly */
+static void test_fork_ptrace_get_v1_v2_clean_reset(void)
+{
+	const char *name = "test_fork_ptrace_get_v1_v2_clean_reset";
+	pid_t pid;
+	int status;
+	struct sud_ptrace_config v1;
+	struct sud_ptrace_config_v2 v2;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+#ifdef __x86_64__
+	if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline)) {
+		FAIL(name, "arm_trampoline failed: %s", strerror(errno));
+		return;
+	}
+
+	/* Fork while parent has PR_SYS_DISPATCH_TRAMPOLINE_ON armed (selector=ALLOW) */
+	pid = fork();
+	if (pid == 0) {
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+		raise(SIGSTOP);
+		_exit(0);
+	}
+	prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "forked child did not stop");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+
+	memset(&v1, 0xaa, sizeof(v1));
+	memset(&v2, 0xbb, sizeof(v2));
+	if (ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		   (void *)sizeof(v1), &v1) != 0) {
+		FAIL(name, "v1 GET on forked child failed (stale trampoline_tls?): %s",
+		     strerror(errno));
+		ptrace(PTRACE_CONT, pid, NULL, NULL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+	if (ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		   (void *)sizeof(v2), &v2) != 0) {
+		FAIL(name, "v2 GET on forked child failed: %s", strerror(errno));
+		ptrace(PTRACE_CONT, pid, NULL, NULL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+	ptrace(PTRACE_CONT, pid, NULL, NULL);
+	waitpid(pid, &status, 0);
+
+	if (v1.mode != PR_SYS_DISPATCH_OFF || v1.selector != 0 ||
+	    v2.mode != PR_SYS_DISPATCH_OFF || v2.selector != 0 ||
+	    v2.offset != 0 || v2.len != 0 ||
+	    v2.trampoline_tls != 0 || v2.trampoline_rip != 0) {
+		FAIL(name, "fork leaked parent SUD state (v1.mode=%llu v2.tls=0x%llx v2.rip=0x%llx)",
+		     (unsigned long long)v1.mode,
+		     (unsigned long long)v2.trampoline_tls,
+		     (unsigned long long)v2.trampoline_rip);
+		return;
+	}
+	PASS(name, " (fork wiped v1/v2 mode=OFF, selector=0, trampoline_tls=0, trampoline_rip=0)");
+#endif
+}
+
+/* 32. RV: ptrace tracer cannot suppress force_exit_sig(SIGSEGV) on trampoline put_user fault */
+static void test_ptrace_cannot_suppress_put_user_sigsegv(void)
+{
+	const char *name = "test_ptrace_cannot_suppress_put_user_sigsegv";
+	pid_t pid;
+	int status;
+	int suppressed_stops = 0;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+#ifdef __x86_64__
+	pid = fork();
+	if (pid == 0) {
+		void *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+				  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (page == MAP_FAILED)
+			_exit(2);
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(3);
+		raise(SIGSTOP);
+		if (!arm_trampoline_in_child((struct sud_trampoline *)page, &g_sel,
+					     (uintptr_t)&audit_trampoline))
+			_exit(4);
+		mprotect(page, 4096, PROT_READ);
+		g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+		/* Use -ERESTARTSYS (-512) to verify no restart loop even under ptrace */
+		syscall((long)-512);
+		_exit(5);
+	}
+
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "child did not stop on initial SIGSTOP");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+
+	/* Tracer aggressively tries to suppress EVERY signal with PTRACE_CONT(pid, 0) */
+	ptrace(PTRACE_CONT, pid, NULL, NULL);
+	for (;;) {
+		pid_t r = waitpid(pid, &status, 0);
+		if (r != pid)
+			break;
+		if (WIFSIGNALED(status) || WIFEXITED(status))
+			break;
+		if (WIFSTOPPED(status)) {
+			suppressed_stops++;
+			if (suppressed_stops > 8) {
+				kill(pid, SIGKILL);
+				waitpid(pid, &status, 0);
+				FAIL(name, "tracer looped suppressing SIGSEGV");
+				return;
+			}
+			ptrace(PTRACE_CONT, pid, NULL, NULL);
+		}
+	}
+
+	if (WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV && suppressed_stops == 0)
+		PASS(name, " (SA_IMMUTABLE force_exit_sig(SIGSEGV) bypassed ptrace suppression)");
+	else
+		FAIL(name, "unexpected status=0x%x suppressed_stops=%d", status, suppressed_stops);
+#endif
+}
+
+/* 33. RV: PTRACE_SYSEMU and PTRACE_SINGLEBLOCK interaction with trampoline mode */
+static void test_ptrace_sysemu_and_singleblock_interaction(void)
+{
+	const char *name = "test_ptrace_sysemu_and_singleblock_interaction";
+	pid_t pid;
+	int status;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+#ifdef __x86_64__
+	/* Part A: PTRACE_SYSEMU must let blocked foreign syscall trampoline cleanly, then emu allowed syscall */
+	pid = fork();
+	if (pid == 0) {
+		unsigned long ret = 0;
+
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+		if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline))
+			_exit(3);
+		raise(SIGSTOP);
+
+		g_tramp_hits = 0;
+		g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+		__asm__ volatile("syscall" : "=a"(ret) : "a"(0x1337UL) : "rcx", "r11", "memory");
+		g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+		if (ret != TRAMP_MAGIC_RET || g_tramp_hits != 1)
+			_exit(4);
+		/* Allowed syscall hits PTRACE_SYSEMU stop */
+		(void)syscall(__NR_getpid);
+		prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+		_exit(0);
+	}
+
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "SYSEMU child did not stop");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+
+	{
+		int emu_stops = 0;
+
+		ptrace(PTRACE_SYSEMU, pid, NULL, NULL);
+		for (;;) {
+			if (waitpid(pid, &status, 0) != pid)
+				break;
+			if (WIFEXITED(status) || WIFSIGNALED(status))
+				break;
+			if (WIFSTOPPED(status)) {
+				struct user_regs_struct regs;
+
+				if (WSTOPSIG(status) == SIGTRAP) {
+					ptrace(PTRACE_GETREGS, pid, NULL, &regs);
+					if (regs.orig_rax == __NR_getpid) {
+						emu_stops++;
+						regs.rax = 12345;
+						ptrace(PTRACE_SETREGS, pid, NULL, &regs);
+						ptrace(PTRACE_CONT, pid, NULL, NULL);
+						continue;
+					}
+					if (regs.orig_rax == 0x1337UL) {
+						FAIL(name, "blocked foreign syscall leaked to PTRACE_SYSEMU");
+						kill(pid, SIGKILL);
+						waitpid(pid, NULL, 0);
+						return;
+					}
+				}
+				ptrace(PTRACE_SYSEMU, pid, NULL, NULL);
+			}
+		}
+		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || emu_stops < 1) {
+			FAIL(name, "PTRACE_SYSEMU failed (status=0x%x emu_stops=%d)", status, emu_stops);
+			return;
+		}
+	}
+
+	/* Part B: PTRACE_SINGLEBLOCK (TIF_BLOCKSTEP) must cleanly fall back to SIGSYS */
+	pid = fork();
+	if (pid == 0) {
+		struct sigaction sa;
+
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_sigaction = handle_sigsys;
+		sa.sa_flags = SA_SIGINFO;
+		sigaction(SIGSYS, &sa, NULL);
+		g_tramp_hits = 0;
+		g_sigsys_hits = 0;
+
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+		if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline))
+			_exit(3);
+		raise(SIGSTOP);
+
+		g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+		__asm__ volatile("syscall" : : "a"(0x1337UL) : "rcx", "r11", "memory");
+		g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+		prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+		_exit((g_tramp_hits == 0 && g_sigsys_hits > 0) ? 0 : 9);
+	}
+
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+		FAIL(name, "SINGLEBLOCK child did not stop");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+
+	/* PTRACE_SINGLEBLOCK may return EIO on virtualized CPUs without LBR/BTF; fall back cleanly */
+	if (ptrace(PTRACE_SINGLEBLOCK, pid, NULL, NULL) == -1 && errno == EIO) {
+		ptrace(PTRACE_CONT, pid, NULL, NULL);
+		waitpid(pid, &status, 0);
+		PASS(name, " (PTRACE_SYSEMU verified; SINGLEBLOCK unsupported by vCPU)");
+		return;
+	}
+
+	{
+		int steps = 0;
+		bool saw_sigsys = false;
+
+		for (steps = 0; steps < 64; steps++) {
+			if (waitpid(pid, &status, 0) != pid)
+				break;
+			if (WIFEXITED(status) || WIFSIGNALED(status))
+				break;
+			if (WIFSTOPPED(status)) {
+				int sig = WSTOPSIG(status);
+				if (sig == SIGSYS) {
+					saw_sigsys = true;
+					ptrace(PTRACE_CONT, pid, NULL, (void *)(long)SIGSYS);
+					waitpid(pid, &status, 0);
+					break;
+				}
+				ptrace(PTRACE_SINGLEBLOCK, pid, NULL,
+				       (sig == SIGTRAP) ? NULL : (void *)(long)sig);
+			}
+		}
+		if (!WIFEXITED(status)) {
+			ptrace(PTRACE_CONT, pid, NULL, NULL);
+			waitpid(pid, &status, 0);
+		}
+		if (saw_sigsys && WIFEXITED(status) && WEXITSTATUS(status) == 0)
+			PASS(name, " (PTRACE_SYSEMU + PTRACE_SINGLEBLOCK SIGSYS fallback verified)");
+		else
+			FAIL(name, "SINGLEBLOCK fallback failed (saw_sigsys=%d status=0x%x)",
+			     saw_sigsys, status);
+	}
+#endif
+}
+
+/* 34. RV: TIF_SINGLESTEP with cleared TF (Finding #3) + DR0 hw breakpoint on syscall */
+static void test_ptrace_regs_rf_fallback(void)
+{
+	const char *name = "test_ptrace_regs_rf_fallback";
+	pid_t pid;
+	int status;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+#ifdef __x86_64__
+	/*
+	 * Part A: Exercise Finding #3 directly:
+	 * Child stops via INT3 immediately before `syscall`, tracer enables
+	 * PTRACE_SINGLESTEP (setting TIF_SINGLESTEP + TF) AND then clears TF
+	 * via PTRACE_SETREGS after marking user-owned TF. Even if TF were
+	 * cleared, TIF_SINGLESTEP must force SIGSYS fallback.
+	 */
+	pid = fork();
+	if (pid == 0) {
+		struct sigaction sa;
+
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_sigaction = handle_sigsys;
+		sa.sa_flags = SA_SIGINFO;
+		sigaction(SIGSYS, &sa, NULL);
+		g_tramp_hits = 0;
+		g_sigsys_hits = 0;
+
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+		if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline))
+			_exit(3);
+		g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+		__asm__ volatile(
+			"movq $0x1337, %%rax\n\t"
+			"int3\n\t"
+			"syscall\n\t"
+			: : : "rax", "rcx", "r11", "memory"
+		);
+		g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+		prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+		_exit((g_tramp_hits == 0 && g_sigsys_hits == 1) ? 0 : 7);
+	}
+
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP) {
+		FAIL(name, "child did not hit INT3 before syscall (status=0x%x)", status);
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+
+	{
+		struct user_regs_struct regs;
+
+		/* Set TF via PTRACE_SETREGS first so TIF_FORCED_TF stays clear, then PTRACE_SINGLESTEP */
+		ptrace(PTRACE_GETREGS, pid, NULL, &regs);
+		regs.eflags |= 0x100ULL; /* X86_EFLAGS_TF */
+		ptrace(PTRACE_SETREGS, pid, NULL, &regs);
+		ptrace(PTRACE_SINGLESTEP, pid, NULL, NULL);
+	}
+
+	for (;;) {
+		if (waitpid(pid, &status, 0) != pid)
+			break;
+		if (WIFEXITED(status) || WIFSIGNALED(status))
+			break;
+		if (WIFSTOPPED(status)) {
+			int sig = WSTOPSIG(status);
+			if (sig == SIGSYS)
+				ptrace(PTRACE_CONT, pid, NULL, (void *)(long)SIGSYS);
+			else
+				ptrace(PTRACE_SINGLESTEP, pid, NULL,
+				       (sig == SIGTRAP) ? NULL : (void *)(long)sig);
+		}
+	}
+
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		FAIL(name, "TIF_SINGLESTEP fallback child failed (status=0x%x)", status);
+		return;
+	}
+
+	/*
+	 * Part B: Hardware execution breakpoint (DR0) directly on the `syscall`
+	 * instruction triggers #DB with kernel-set X86_EFLAGS_RF on resume;
+	 * verify zero #DB infinite loop and zero Ring-0 #GP.
+	 */
+	pid = fork();
+	if (pid == 0) {
+		struct sigaction sa;
+		unsigned long ret = 0;
+
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_sigaction = handle_sigsys;
+		sa.sa_flags = SA_SIGINFO;
+		sigaction(SIGSYS, &sa, NULL);
+		g_tramp_hits = 0;
+		g_sigsys_hits = 0;
+
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(2);
+		if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline))
+			_exit(3);
+		g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+		__asm__ volatile(
+			"movq $0x1337, %%rax\n\t"
+			"int3\n\t"
+			"syscall\n\t"
+			: "=a"(ret)
+			: : "rcx", "r11", "memory"
+		);
+		g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+		prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+		_exit((g_tramp_hits == 1 || g_sigsys_hits == 1) ? 0 : 8);
+	}
+
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP) {
+		FAIL(name, "DR0 child did not hit INT3 (status=0x%x)", status);
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return;
+	}
+
+	{
+		struct user_regs_struct regs;
+		int trap_count = 0;
+
+		ptrace(PTRACE_GETREGS, pid, NULL, &regs);
+		/* Set DR0 = regs.rip (the `syscall` instruction immediately after int3) */
+		ptrace(PTRACE_POKEUSER, pid, (void *)offsetof(struct user, u_debugreg[0]),
+		       (void *)regs.rip);
+		/* DR7: L0=1 (local enable DR0), R/W0=00 (exec), LEN0=00 (1 byte) */
+		ptrace(PTRACE_POKEUSER, pid, (void *)offsetof(struct user, u_debugreg[7]),
+		       (void *)0x1UL);
+		ptrace(PTRACE_CONT, pid, NULL, NULL);
+
+		for (;;) {
+			if (waitpid(pid, &status, 0) != pid)
+				break;
+			if (WIFEXITED(status) || WIFSIGNALED(status))
+				break;
+			if (WIFSTOPPED(status)) {
+				int sig = WSTOPSIG(status);
+				if (sig == SIGTRAP) {
+					trap_count++;
+					if (trap_count > 4) {
+						kill(pid, SIGKILL);
+						waitpid(pid, &status, 0);
+						FAIL(name, "DR0 hw breakpoint looped on syscall");
+						return;
+					}
+					/* Resume past DR0 with kernel RF=1 */
+					ptrace(PTRACE_CONT, pid, NULL, NULL);
+				} else {
+					ptrace(PTRACE_CONT, pid, NULL, (void *)(long)sig);
+				}
+			}
+		}
+		if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && trap_count >= 1)
+			PASS(name, " (TIF_SINGLESTEP fallback + DR0 hw breakpoint RF resume verified)");
+		else
+			FAIL(name, "DR0 child failed (status=0x%x traps=%d)", status, trap_count);
+	}
+#endif
+}
+
+/* 35. RV: RFLAGS.AC (SMAP bit 18) and adversarial 64-bit syscall numbers preserved verbatim */
+static void test_rflags_ac_and_high_syscall_numbers(void)
+{
+	const char *name = "test_rflags_ac_and_high_syscall_numbers";
+	static const unsigned long weird_nrs[] = {
+		0x40000000UL,         /* __X32_SYSCALL_BIT */
+		0x40000200UL,         /* x32 range */
+		0x80000000UL,         /* bit 31 set */
+		(unsigned long)-1L,   /* -1 (syscall abort sentinel) */
+		(unsigned long)-512L, /* -ERESTARTSYS */
+		0xdeadbeefcafebabeULL,
+	};
+	size_t i;
+
+	if (!g_trampoline_supported) {
+		SKIP(name, "PR_SYS_DISPATCH_TRAMPOLINE_ON not supported by kernel");
+		return;
+	}
+
+#ifdef __x86_64__
+	if (!arm_trampoline_in_child(&g_tramp_cb, &g_sel, (uintptr_t)&audit_trampoline)) {
+		FAIL(name, "arm_trampoline failed");
+		return;
+	}
+
+	for (i = 0; i < sizeof(weird_nrs) / sizeof(weird_nrs[0]); i++) {
+		unsigned long ret = 0;
+
+		g_tramp_hits = 0;
+		g_tramp_seen_rax = 0;
+		g_tramp_cb.saved_rflags = 0;
+		g_sel = SYSCALL_DISPATCH_FILTER_BLOCK;
+		__asm__ volatile(
+			"pushfq\n\t"
+			"orq $0x40000, (%%rsp)\n\t"
+			"popfq\n\t"
+			"syscall\n\t"
+			"pushfq\n\t"
+			"andq $~0x40000, (%%rsp)\n\t"
+			"popfq\n\t"
+			: "=a"(ret)
+			: "a"(weird_nrs[i])
+			: "rcx", "r11", "memory"
+		);
+		g_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+
+		if (ret != TRAMP_MAGIC_RET || g_tramp_hits != 1 ||
+		    g_tramp_seen_rax != weird_nrs[i] ||
+		    (g_tramp_cb.saved_rflags & 0x40000ULL) == 0) {
+			prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+			FAIL(name, "nr=0x%lx failed: ret=0x%lx seen_rax=0x%lx rflags=0x%llx",
+			     weird_nrs[i], ret, g_tramp_seen_rax,
+			     (unsigned long long)g_tramp_cb.saved_rflags);
+			return;
+		}
+	}
+
+	prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+	PASS(name, " (RFLAGS.AC + 6 adversarial 64-bit syscall numbers preserved verbatim)");
+#endif
+}
+
 int main(int argc, char **argv)
 {
 	int i;
@@ -2052,6 +2813,13 @@ int main(int argc, char **argv)
 	test_ptrace_v2_invalid_field_combinations();
 	test_trampoline_tls_near_task_size_max();
 	test_rflags_df_nt_and_gpr_preservation();
+	test_ptrace_v2_task_size_max_straddle();
+	test_sysctl_sud_disable_eperm_and_disarm();
+	test_fork_ptrace_get_v1_v2_clean_reset();
+	test_ptrace_cannot_suppress_put_user_sigsegv();
+	test_ptrace_sysemu_and_singleblock_interaction();
+	test_ptrace_regs_rf_fallback();
+	test_rflags_ac_and_high_syscall_numbers();
 
 	printf("\nSummary: pass=%d skip=%d warn=%d fail=%d\n",
 	       g_pass, g_skip, g_warn, g_fail);

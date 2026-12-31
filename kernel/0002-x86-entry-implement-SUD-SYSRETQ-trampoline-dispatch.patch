@@ -1,10 +1,9 @@
-From 95adb32408c637d46ace8099aa5867dbb73fa1c5 Mon Sep 17 00:00:00 2001
+From 5e8bcf454b14eda013e7f6241eb199322e0c38d3 Mon Sep 17 00:00:00 2001
 From: Alexander Arnold <alexanderjarnold@icloud.com>
-Date: Tue, 29 Dec 2026 16:51:15 +0000
-Subject: [PATCH RFC 2/3] x86/entry: implement SUD SYSRETQ trampoline
- dispatch
+Date: Thu, 31 Dec 2026 00:10:35 +0000
+Subject: [PATCH RFC] x86/entry: implement SUD SYSRETQ trampoline dispatch
 
-Implement arch_validate_sud_trampoline_rip() and
+Implement arch_validate_sud_trampoline() and
 arch_syscall_user_dispatch_trampoline() out-of-line in
 arch/x86/entry/sud.c for x86-64 builds with
 CONFIG_SYSCALL_USER_DISPATCH enabled.
@@ -13,9 +12,10 @@ When a blocked 64-bit native syscall traps under
 PR_SYS_DISPATCH_TRAMPOLINE_ON:
 1. Validate hardware SYSRETQ preconditions (regs->cs == __USER_CS,
    regs->ss == __USER_DS, !in_ia32_syscall(), !shstk_is_enabled(),
-   and TF/RF clear); otherwise fall back to standard SIGSYS delivery.
-   (Do not check in_x32_syscall(), which inspects orig_ax bit 30 and
-   would falsely reject foreign syscall numbers with bit 30 set.)
+   !TIF_SINGLESTEP, !TIF_BLOCKSTEP, and TF/RF clear); otherwise fall
+   back to standard SIGSYS delivery.  (Do not check in_x32_syscall(),
+   which inspects orig_ax bit 30 and would falsely reject foreign
+   syscall numbers with bit 30 set.)
 2. Write the exact return RIP (syscall + 2) and RFLAGS into the
    per-thread struct syscall_user_dispatch_trampoline control block and
    clear *selector = SYSCALL_DISPATCH_FILTER_ALLOW (using untagged_addr()
@@ -31,15 +31,18 @@ PR_SYS_DISPATCH_TRAMPOLINE_ON:
    syscall_user_dispatch_clear_on_dispatch(), suppressing spurious
    unpaired PTRACE_SYSCALL, audit, and tracepoint exit events.
 
-arch_validate_sud_trampoline_rip() inspects the target task's CET User
-Shadow Stack feature bit (ARCH_SHSTK_SHSTK) so both prctl() and
-cross-task CRIU ptrace restore reject trampoline mode on SHSTK tasks.
+arch_validate_sud_trampoline() inspects the target task's CET User
+Shadow Stack feature bit (ARCH_SHSTK_SHSTK) and enforces strict
+non-wrapping < TASK_SIZE_MAX bounds on rip, the 48-byte trampoline
+control block, and the selector byte so neither prctl() nor cross-task
+CRIU ptrace restore can accept guard-page straddling or non-canonical
+addresses.
 
 Signed-off-by: Alexander Arnold <alexanderjarnold@icloud.com>
 ---
  arch/x86/entry/Makefile |   4 ++
- arch/x86/entry/sud.c    | 102 ++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 106 insertions(+)
+ arch/x86/entry/sud.c    | 121 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 125 insertions(+)
  create mode 100644 arch/x86/entry/sud.c
 
 diff --git a/arch/x86/entry/Makefile b/arch/x86/entry/Makefile
@@ -56,10 +59,10 @@ index 83b4762d6e..239f551325 100644
 +endif
 diff --git a/arch/x86/entry/sud.c b/arch/x86/entry/sud.c
 new file mode 100644
-index 0000000000..4fb2c19182
+index 0000000000..81f8bace4b
 --- /dev/null
 +++ b/arch/x86/entry/sud.c
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,121 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * x86-64 Syscall User Dispatch (SUD) zero-SIGSYS SYSRETQ trampoline support.
@@ -82,9 +85,14 @@ index 0000000000..4fb2c19182
 +#include <asm/syscall.h>
 +#include <asm/thread_info.h>
 +
-+int arch_validate_sud_trampoline_rip(struct task_struct *task,
-+				     unsigned long rip)
++int arch_validate_sud_trampoline(struct task_struct *task,
++				 unsigned long rip,
++				 unsigned long untagged_tls,
++				 unsigned long untagged_sel)
 +{
++	const unsigned long tls_len =
++		sizeof(struct syscall_user_dispatch_trampoline);
++
 +	/*
 +	 * CET User Shadow Stack requires kernel-maintained shadow stack
 +	 * frames across asynchronous control-flow redirection; reject
@@ -106,6 +114,18 @@ index 0000000000..4fb2c19182
 +	if (!access_ok((void __user *)rip, 1))
 +		return -EFAULT;
 +
++	/*
++	 * x86-64 __access_ok() optimizes size <= PAGE_SIZE to
++	 * (ptr <= USER_PTR_MAX) without checking (ptr + size).  Enforce
++	 * strict non-wrapping bounds below TASK_SIZE_MAX for both the
++	 * control block and selector byte so neither can land on or
++	 * straddle the top guard page (or non-canonical space under LAM).
++	 */
++	if (untagged_tls + tls_len < untagged_tls ||
++	    untagged_tls + tls_len > TASK_SIZE_MAX ||
++	    untagged_sel >= TASK_SIZE_MAX)
++		return -EFAULT;
++
 +	return 0;
 +}
 +
@@ -119,14 +139,16 @@ index 0000000000..4fb2c19182
 +
 +	/*
 +	 * Fall back to standard SIGSYS delivery for 32-bit/compat CS/SS,
-+	 * CET User Shadow Stack enabled after registration, or when
-+	 * single-step (TF) / resume (RF) flags require a real trap and
-+	 * cannot exit via hardware SYSRETQ.
++	 * CET User Shadow Stack enabled after registration, debugger
++	 * single/block-stepping, or when TF/RF flags require a real trap
++	 * and cannot exit via hardware SYSRETQ.
 +	 */
 +	if (unlikely(regs->cs != __USER_CS ||
 +		     regs->ss != __USER_DS ||
 +		     in_ia32_syscall() ||
 +		     shstk_is_enabled() ||
++		     test_thread_flag(TIF_SINGLESTEP) ||
++		     test_thread_flag(TIF_BLOCKSTEP) ||
 +		     (saved_rflags & (X86_EFLAGS_TF | X86_EFLAGS_RF))))
 +		return false;
 +

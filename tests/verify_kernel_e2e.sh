@@ -53,7 +53,13 @@ fi
 
 if [[ "$SKIP_KERNEL_BUILD" != "1" ]]; then
     echo "=== [Kernel-E2E 2/6] x86-64 patched kernel build (BTF + BPF_LSM + TPM2 + SUD) ==="
+    PATCH_HASH="$(sha256sum "$REPO_ROOT"/kernel/0001-*.patch "$REPO_ROOT"/kernel/0002-*.patch "$REPO_ROOT"/kernel/0003-*.patch | sha256sum | awk '{print $1}')"
+    NEED_FULL_CONFIG=0
     if [[ ! -f "$BZIMAGE" ]] || ! grep -q "CONFIG_BPF_LSM=y" "$KBUILD_X64/.config" 2>/dev/null || ! grep -q "CONFIG_SECCOMP_FILTER=y" "$KBUILD_X64/.config" 2>/dev/null || ! grep -q "CONFIG_TCG_TIS=y" "$KBUILD_X64/.config" 2>/dev/null || ! grep -q "CONFIG_CROSS_MEMORY_ATTACH=y" "$KBUILD_X64/.config" 2>/dev/null; then
+        NEED_FULL_CONFIG=1
+    fi
+
+    if [[ "$NEED_FULL_CONFIG" -eq 1 ]]; then
         git -C "$LINUX_SRC" reset --hard HEAD
         git -C "$LINUX_SRC" clean -fd
         git -C "$LINUX_SRC" apply "$REPO_ROOT"/kernel/0001-*.patch \
@@ -145,8 +151,21 @@ EOF
         make -C "$LINUX_SRC" -j"$(nproc)" O="$KBUILD_X64" ARCH=x86_64 "${KBUILD_EXTRA[@]}" W=1 \
             kernel/entry/syscall_user_dispatch.o arch/x86/entry/sud.o
         make -C "$LINUX_SRC" -j"$(nproc)" O="$KBUILD_X64" ARCH=x86_64 "${KBUILD_EXTRA[@]}" bzImage
+        echo "$PATCH_HASH" > "$KBUILD_X64/.patches.sha256"
+    elif [[ "$(cat "$KBUILD_X64/.patches.sha256" 2>/dev/null || true)" != "$PATCH_HASH" ]]; then
+        echo "[INFO] Kernel patches updated — fast incremental re-apply + bzImage relink"
+        # Revert only previously-modified files so unchanged source timestamps stay intact for kbuild
+        git -C "$LINUX_SRC" checkout -- .
+        rm -f "$LINUX_SRC/arch/x86/entry/sud.c"
+        git -C "$LINUX_SRC" apply "$REPO_ROOT"/kernel/0001-*.patch \
+                                  "$REPO_ROOT"/kernel/0002-*.patch \
+                                  "$REPO_ROOT"/kernel/0003-*.patch
+        make -C "$LINUX_SRC" -j"$(nproc)" O="$KBUILD_X64" ARCH=x86_64 "${KBUILD_EXTRA[@]}" W=1 \
+            kernel/entry/syscall_user_dispatch.o arch/x86/entry/sud.o
+        make -C "$LINUX_SRC" -j"$(nproc)" O="$KBUILD_X64" ARCH=x86_64 "${KBUILD_EXTRA[@]}" bzImage
+        echo "$PATCH_HASH" > "$KBUILD_X64/.patches.sha256"
     else
-        echo "[INFO] Reusing existing BTF+BPF_LSM patched bzImage at $BZIMAGE"
+        echo "[INFO] Reusing existing BTF+BPF_LSM patched bzImage at $BZIMAGE (patches unchanged)"
     fi
 fi
 
